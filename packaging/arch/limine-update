@@ -1,0 +1,9 @@
+#!/usr/bin/bash
+set -euo pipefail
+
+if (( $# != 0 )); then
+    printf '%s\n' 'This command is the CachyOS Recovery callback. Use limine-bootsmith for normal operations.' >&2
+    exit 2
+fi
+
+exec /usr/bin/limine-bootsmith recovery-rollback publish

@@ -1,0 +1,1338 @@
+use std::fs;
+use std::path::Path;
+use std::process::{Command, Output, Stdio};
+
+use limine_bootsmith::deployment::hash_bytes;
+
+const TARGET: &str = "UEFI/x86-64/x86-64";
+
+fn settings(boot: &Path) -> String {
+    format!(
+        "boot = {:?}\nconfig = {:?}\ntargets = [{TARGET:?}]\n",
+        boot,
+        boot.join("limine.conf")
+    )
+}
+
+#[test]
+fn configured_entries_publish_in_order_and_keep_referenced_files_unmanaged() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+    let output = root.join("output");
+    let boot = output.join("boot");
+    let config = boot.join("limine.conf");
+    fs::create_dir_all(&boot).unwrap();
+    fs::create_dir(root.join("modules")).unwrap();
+    let pacman = root.join("pacman");
+    fs::write(&pacman, "#!/bin/sh\nexit 0\n").unwrap();
+    fs::set_permissions(&pacman, fs::Permissions::from_mode(0o755)).unwrap();
+    fs::write(root.join("vmlinuz"), b"managed kernel").unwrap();
+    fs::write(root.join("initrd"), b"managed initrd").unwrap();
+    fs::write(boot.join("early.img"), b"external initrd").unwrap();
+    let base = "[hook]\nmodules = 'modules'\nearly_initrds = ['absent.img']\n[assets]\nrescue = 'vmlinuz'\n";
+    let zebra = "[entries.zebra]\ntitle = 'Zebra'\nkernel = 'asset:rescue'\ninitrds = ['boot():/early.img', 'initrd']\n";
+    let alpha = "[entries.alpha]\ntitle = 'Alpha'\nkernel = 'asset:rescue'\n";
+    let path = root.join("settings.toml");
+    fs::write(&path, format!("{base}{zebra}{alpha}")).unwrap();
+    let run = |args: &[&str]| {
+        command(root)
+            .current_dir(root)
+            .env("LIMINE_BOOTSMITH_OUTPUT_DIR", &output)
+            .env("PATH", root)
+            .args(args)
+            .output()
+            .unwrap()
+    };
+
+    let preview = success(run(&["update", "--dry-run"]));
+    assert!(preview.contains("Preview new menu"));
+    assert!(preview.find("Zebra").unwrap() < preview.find("Alpha").unwrap());
+    assert!(!config.exists());
+    assert!(!boot.join("EFI/Bootsmith/Files").exists());
+    success(run(&["update"]));
+    assert!(!boot.join("limine.conf.before-repair").exists());
+    let initial = fs::read_to_string(&config).unwrap();
+    assert!(initial.find("/Zebra").unwrap() < initial.find("/Alpha").unwrap());
+    assert!(initial.find("boot():/early.img").unwrap() < initial.find("Files/initrd-").unwrap());
+    assert_eq!(initial.matches("Files/kernel-").count(), 2);
+    assert_eq!(
+        fs::read_dir(boot.join("EFI/Bootsmith/Files"))
+            .unwrap()
+            .count(),
+        2
+    );
+    success(run(&["update"]));
+    assert_eq!(fs::read_to_string(&config).unwrap(), initial);
+
+    // The second row is Alpha before the TOML tables are moved.
+    let with_default = format!("default_entry: 2\n{initial}");
+    fs::write(&config, &with_default).unwrap();
+    let alpha = alpha.replace("title = 'Alpha'", "title = 'Alpha renamed'");
+    fs::write(&path, format!("{base}{alpha}{zebra}")).unwrap();
+    let preview = run(&["update", "--dry-run", "--json"]);
+    assert!(
+        preview.status.success(),
+        "{}",
+        String::from_utf8_lossy(&preview.stderr)
+    );
+    let candidate = json(&preview);
+    let candidate = candidate["result"]["candidate_config"].as_str().unwrap();
+    assert!(candidate.find("/Alpha renamed").unwrap() < candidate.find("/Zebra").unwrap());
+    assert!(candidate.contains("default_entry: Alpha renamed"));
+    assert_eq!(fs::read_to_string(&config).unwrap(), with_default);
+    success(run(&["update"]));
+    assert_eq!(fs::read_to_string(&config).unwrap(), candidate);
+    assert!(success(run(&["list"])).contains("Default  Alpha renamed"));
+
+    let edit = run(&["edit", "Zebra", "--title", "Renamed"]);
+    assert!(!edit.status.success());
+    assert!(String::from_utf8_lossy(&edit.stderr).contains("settings.toml"));
+    success(run(&["add", "Manual", "--kernel", "asset:rescue"]));
+    fs::write(&path, format!("{base}{alpha}")).unwrap();
+    let without_source = root.join("vmlinuz");
+    fs::remove_file(&without_source).unwrap();
+    let updated = run(&["update"]);
+    assert!(String::from_utf8_lossy(&updated.stderr).contains("using the deployed copy"));
+    success(updated);
+    let menu = fs::read_to_string(&config).unwrap();
+    assert!(!menu.contains("/Zebra"));
+    assert!(menu.contains("/Alpha renamed"));
+    assert!(menu.contains("/Manual"));
+    assert_eq!(
+        fs::read(boot.join("early.img")).unwrap(),
+        b"external initrd"
+    );
+    let invalid = "this is not a Limine option\n";
+    fs::write(&config, invalid).unwrap();
+    assert!(!run(&["update", "--dry-run"]).status.success());
+    assert!(!run(&["update"]).status.success());
+    assert_eq!(fs::read_to_string(&config).unwrap(), invalid);
+}
+
+#[test]
+fn update_reorders_managed_groups_around_an_intact_settings_section() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+    let output = root.join("output");
+    let boot = output.join("boot");
+    let config = boot.join("limine.conf");
+    fs::create_dir_all(&boot).unwrap();
+    fs::create_dir(root.join("modules")).unwrap();
+    fs::write(root.join("pacman"), "#!/bin/sh\nexit 0\n").unwrap();
+    fs::set_permissions(root.join("pacman"), fs::Permissions::from_mode(0o755)).unwrap();
+    fs::write(root.join("vmlinuz"), b"kernel").unwrap();
+    fs::write(
+        root.join("settings.toml"),
+        concat!(
+            "[hook]\nmodules = 'modules'\n[menu]\ngroup_order = ['Second', 'First']\n",
+            "[entries.one]\ntitle = 'One'\nkernel = 'vmlinuz'\n",
+            "[entries.two]\ntitle = 'Two'\nkernel = 'vmlinuz'\n",
+        ),
+    )
+    .unwrap();
+    let first = "/+First\ncomment: machine-id=1234567890abcdef1234567890abcdef\n//First Linux\nprotocol: linux\npath: boot():/first\n";
+    let second = "/Second\ncomment: machine-id=abcdef1234567890abcdef1234567890\n//Second Linux\nprotocol: linux\npath: boot():/second\n";
+    fs::write(
+        &config,
+        format!(
+            "default_entry: 3\n{first}# Begin Bootsmith settings entries\n\
+         /One\nprotocol: linux\npath: boot():/old\ncomment: bootsmith-declaration: one\n\
+         /Two\nprotocol: linux\npath: boot():/old\ncomment: bootsmith-declaration: two\n\
+         # End Bootsmith settings entries\n{second}"
+        ),
+    )
+    .unwrap();
+    let run = |args: &[&str]| {
+        command(root)
+            .env("LIMINE_BOOTSMITH_OUTPUT_DIR", &output)
+            .env("PATH", root)
+            .args(args)
+            .output()
+            .unwrap()
+    };
+
+    assert!(success(run(&["list"])).contains("Default  One"));
+    let preview = run(&["update", "--dry-run", "--json"]);
+    assert!(
+        preview.status.success(),
+        "{}",
+        String::from_utf8_lossy(&preview.stderr)
+    );
+    let preview = json(&preview);
+    let candidate = preview["result"]["candidate_config"].as_str().unwrap();
+    let ordered = [
+        "/Second\n",
+        "# Begin Bootsmith settings entries\n",
+        "/One\n",
+        "/Two\n",
+        "# End Bootsmith settings entries\n",
+        "/+First\n",
+    ];
+    assert!(
+        ordered
+            .map(|line| candidate.find(line).unwrap())
+            .is_sorted(),
+        "{candidate}"
+    );
+    success(run(&["update"]));
+    assert_eq!(fs::read_to_string(&config).unwrap(), candidate);
+    assert!(success(run(&["list"])).contains("Default  One"));
+    success(run(&["update"]));
+    assert_eq!(fs::read_to_string(&config).unwrap(), candidate);
+}
+
+fn command(boot: &Path) -> Command {
+    let path = boot.join("settings.toml");
+    if !path.exists() {
+        fs::write(&path, settings(boot)).unwrap();
+    }
+    let mut command = Command::new(env!("CARGO_BIN_EXE_limine-bootsmith"));
+    command.arg("--settings").arg(path);
+    command
+}
+
+#[test]
+fn replaces_a_target_specific_efi_image_with_a_gzip_reference() {
+    let temp = tempfile::tempdir().unwrap();
+    let boot = temp.path();
+    let config = boot.join("limine.conf");
+    let text = "/Shell\nif_arch: x86-64\nprotocol: efi\npath: boot():/old.efi\n";
+    fs::write(&config, text).unwrap();
+    fs::write(
+        boot.join("settings.toml"),
+        format!("boot = {boot:?}\nconfig = {config:?}\ntargets = [\"{TARGET}\", \"UEFI/aarch64/aarch64\"]\nprimary_target = \"{TARGET}\"\n"),
+    ).unwrap();
+    // A minimal x86-64 EFI application compressed with gzip.
+    let stored = hex::decode("1f8b08000000000002fff38d62201b380071802b03434a1baa780110733331500cb848500b00f79bb434c8000000").unwrap();
+    fs::write(boot.join("shell.efi.gz"), &stored).unwrap();
+    let wrong = format!("$boot():/shell.efi.gz#{}", hash_bytes(b"wrong"));
+    let attempt = command(boot)
+        .args(["edit", "Shell", "--file", &wrong])
+        .output()
+        .unwrap();
+    assert!(!attempt.status.success());
+    assert!(String::from_utf8_lossy(&attempt.stderr).contains("digest verification"));
+    assert_eq!(fs::read_to_string(&config).unwrap(), text);
+
+    let reference = format!("$boot():/shell.efi.gz#{}", hash_bytes(&stored));
+    success(
+        command(boot)
+            .args(["edit", "Shell", "--file", &reference])
+            .output()
+            .unwrap(),
+    );
+    let menu = fs::read_to_string(&config).unwrap();
+    assert!(menu.contains(&format!("path: {reference}")));
+    assert!(menu.contains("if_arch: x86-64"));
+    assert!(!boot.join("EFI/Bootsmith/Files").exists());
+}
+
+fn json(output: &Output) -> serde_json::Value {
+    assert!(!output.stdout.contains(&0x1b));
+    let value: serde_json::Value = serde_json::from_slice(&output.stdout)
+        .unwrap_or_else(|error| panic!("{error}\n{}", String::from_utf8_lossy(&output.stderr)));
+    assert_eq!(value["schema_version"], 1);
+    value
+}
+
+fn success(output: Output) -> String {
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    String::from_utf8(output.stdout).unwrap()
+}
+
+#[test]
+fn local_output_builds_a_menu_and_artifacts_away_from_the_installed_boot() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let temp = tempfile::tempdir().unwrap();
+    let host = temp.path().join("installed");
+    let modules = host.join("modules/6.1");
+    let local = temp.path().join("trial");
+    fs::create_dir_all(&modules).unwrap();
+    fs::write(modules.join("pkgbase"), "linux\n").unwrap();
+    fs::write(modules.join("vmlinuz"), b"kernel").unwrap();
+    fs::write(modules.join("modules.builtin"), b"fixture").unwrap();
+    fs::write(host.join("limine.conf"), "# installed menu\n").unwrap();
+    let installed_initrds = [host.join("early.img"), host.join("from-cmdline.img")];
+    for (path, contents) in installed_initrds.iter().zip([b"early", b"extra"]) {
+        fs::write(path, contents).unwrap();
+    }
+    fs::write(
+        host.join("settings.toml"),
+        format!(
+            "{}\n[limine]\nremember_last_entry=true\n\n[esp]\nfilesystem_uuid='1234-ABCD'\n[enrollment]\nbinary='installed.efi'\n[hook]\ngenerator='booster'\ngroup='Trial'\nmodules='modules'\nproducer_store='installed-store'\nmachine='1234567890abcdef1234567890abcdef'\ncmdline='root=UUID=fixture initrd=/from-cmdline.img'\nearly_initrds=['early.img']\nfallback=true\n",
+            settings(&host),
+        ),
+    )
+    .unwrap();
+    for (name, script) in [
+        (
+            "pacman",
+            "test \"$1\" = -Ql && printf 'linux %s/pkgbase\\n' \"$FIXTURE_MODULES\"",
+        ),
+        (
+            "booster",
+            "for destination do :; done\nprintf 'initramfs fixture' > \"$destination\"",
+        ),
+    ] {
+        let script_path = host.join(name);
+        fs::write(&script_path, format!("#!/bin/sh\n{script}\n")).unwrap();
+        fs::set_permissions(&script_path, fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    let run = |args: &[&str]| {
+        command(&host)
+            .env("LIMINE_BOOTSMITH_OUTPUT_DIR", &local)
+            .env("PATH", &host)
+            .env("FIXTURE_MODULES", &modules)
+            .args(args)
+            .output()
+            .unwrap()
+    };
+
+    let applied = run(&["update", "--json"]);
+    let diagnostics = String::from_utf8_lossy(&applied.stderr);
+    assert!(applied.status.success(), "{diagnostics}");
+    assert!(!diagnostics.contains("warning:"), "{diagnostics}");
+    assert_eq!(json(&applied)["result"]["built"], 2);
+
+    let config_path = local.join("boot/limine.conf");
+    let mut misplaced = fs::read_to_string(&config_path).unwrap();
+    for contents in [b"early", b"extra"] {
+        assert!(misplaced.contains(&hash_bytes(contents).to_string()));
+    }
+    let microcode = b"local standalone microcode";
+    for filename in ["intel-ucode.img", "amd-ucode.img"] {
+        fs::write(local.join("boot").join(filename), microcode).unwrap();
+    }
+    let normal = misplaced.find("//linux\n").unwrap();
+    let fallback = misplaced.find("//linux (fallback)\n").unwrap();
+    misplaced = format!(
+        "{}{}{}",
+        &misplaced[..normal],
+        &misplaced[fallback..],
+        &misplaced[normal..fallback]
+    )
+    .replace("/+Trial\n", "\t/+  Trial \t\n")
+    .replace(
+        "//linux\n",
+        "   //   linux  \n${NOTE}:value\n${KEY}:literal\n",
+    )
+    .replace("    protocol: linux\n", "\tprotocol:\tlinux  \n");
+    misplaced.insert_str(0, "${NOTE}=comment: test\n${KEY}=comment\n");
+    let owner = hash_bytes(b"1234567890abcdef1234567890abcdef/discovered-os").to_string();
+    misplaced.insert_str(
+        misplaced.find("\t/+  Trial").unwrap(),
+        &format!(
+            "/+Other operating systems\ncomment: machine-id={} order-priority=50\n\
+             //Windows Boot Manager\nprotocol: efi_boot_entry\nentry: Windows Boot Manager\n",
+            &owner[..32]
+        ),
+    );
+    fs::write(&config_path, misplaced).unwrap();
+    assert!(success(run(&["list"])).contains("Default  Other operating systems (implicit)"));
+    success(run(&["update", "--dry-run"]));
+
+    let update = run(&["update"]);
+    let diagnostics = String::from_utf8_lossy(&update.stderr);
+    assert!(update.status.success(), "{diagnostics}");
+    assert!(
+        diagnostics.contains("booster linux 6.1 built"),
+        "{diagnostics}"
+    );
+    assert!(
+        diagnostics.contains("booster linux 6.1 (fallback) built"),
+        "{diagnostics}"
+    );
+    assert!(!diagnostics.contains("(normal)"), "{diagnostics}");
+    let config = fs::read_to_string(&config_path).unwrap();
+    assert!(config.contains("remember_last_entry: yes"));
+    assert!(config.contains("boot():/EFI/Bootsmith/Assets/"));
+    assert!(config.contains("\n/+Trial\n    comment: machine-id="));
+    assert!(config.find("\n//linux\n").unwrap() < config.find("\n//linux (fallback)\n").unwrap());
+    assert_eq!(config.matches("\n    protocol: linux\n").count(), 2);
+    assert!(config.contains("\n${NOTE}:value\n    ${KEY}: literal\n"));
+    assert!(config.contains("\n//Windows Boot Manager\nprotocol: efi_boot_entry\n"));
+    assert!(!config.contains('\t'));
+    if matches!(
+        limine_bootsmith::generators::Microcode::default()
+            .vendor
+            .as_deref(),
+        Some("GenuineIntel" | "AuthenticAMD")
+    ) {
+        assert!(config.contains(&hash_bytes(microcode).to_string()));
+    }
+    assert!(local.join("kernels").is_dir());
+    let menu = success(run(&["list"]));
+    assert!(menu.contains("Default  Trial (implicit)"));
+    assert!(menu.contains("Trial/linux"));
+    assert!(
+        menu.find("Trial  [directory]").unwrap()
+            < menu.find("Other operating systems  [directory]").unwrap()
+    );
+    success(run(&["update"]));
+    assert_eq!(fs::read_to_string(&config_path).unwrap(), config);
+    success(run(&["check"]));
+    let preview = run(&["reset", "--dry-run"]);
+    assert!(preview.stderr.is_empty());
+    let preview = success(preview);
+    assert!(preview.contains("Selection  last booted entry when available"));
+    assert!(preview.contains("booster (fallback)"));
+    assert!(!preview.contains("(normal)"));
+    let preview = run(&["reset", "--dry-run", "--json"]);
+    assert!(preview.status.success());
+    assert_eq!(
+        json(&preview)["result"]["builds"][0]["early_initrds"],
+        serde_json::json!(installed_initrds)
+    );
+    let preview = run(&["update", "--dry-run", "--select-default", "Trial/linux"]);
+    assert!(preview.stderr.is_empty());
+    assert!(success(preview).contains("Requested default  Trial/linux"));
+    assert_eq!(fs::read_to_string(&config_path).unwrap(), config);
+    assert_eq!(
+        fs::read_to_string(host.join("limine.conf")).unwrap(),
+        "# installed menu\n"
+    );
+    assert!(!host.join(".limine-bootsmith.lock").exists());
+    assert!(!host.join("installed-store").exists());
+
+    let restricted_boot = temp.path().join("restricted-boot");
+    fs::create_dir(&restricted_boot).unwrap();
+    let settings_path = host.join("settings.toml");
+    let source = fs::read_to_string(&settings_path).unwrap();
+    fs::write(
+        &settings_path,
+        source
+            .replacen(
+                &format!("boot = {host:?}"),
+                &format!("boot = {restricted_boot:?}"),
+                1,
+            )
+            .replace(
+                "early_initrds=['early.img']",
+                "early_initrds=['boot():/early.img']",
+            ),
+    )
+    .unwrap();
+    let local_initrds = [
+        local.join("boot/early.img"),
+        local.join("boot/from-cmdline.img"),
+    ];
+    let local_contents = [b"local early", b"local extra"];
+    for (path, contents) in local_initrds.iter().zip(local_contents) {
+        fs::write(path, contents).unwrap();
+    }
+    fs::set_permissions(&restricted_boot, fs::Permissions::from_mode(0o000)).unwrap();
+    let preview = run(&["update", "--dry-run", "--json"]);
+    let applied = run(&["update"]);
+    fs::set_permissions(&restricted_boot, fs::Permissions::from_mode(0o700)).unwrap();
+    assert!(
+        preview.status.success(),
+        "{}",
+        String::from_utf8_lossy(&preview.stderr)
+    );
+    assert_eq!(
+        json(&preview)["result"]["builds"][0]["early_initrds"],
+        serde_json::json!(local_initrds)
+    );
+    success(applied);
+    let config = fs::read_to_string(&config_path).unwrap();
+    for contents in local_contents {
+        assert!(config.contains(&hash_bytes(contents).to_string()));
+    }
+
+    let rejected = command(&host)
+        .env("LIMINE_BOOTSMITH_OUTPUT_DIR", "")
+        .args(["reset", "--dry-run"])
+        .output()
+        .unwrap();
+    assert!(!rejected.status.success());
+    assert!(String::from_utf8_lossy(&rejected.stderr).contains("must name a local directory"));
+}
+
+#[test]
+fn confirmed_local_cleanup_keeps_artifacts_used_by_a_second_menu() {
+    let temp = tempfile::tempdir().unwrap();
+    let installed = temp.path().join("installed");
+    let output = temp.path().join("trial");
+    let boot = output.join("boot");
+    fs::create_dir(&installed).unwrap();
+    fs::create_dir_all(boot.join("EFI/Bootsmith/Media")).unwrap();
+    fs::write(boot.join("limine.conf"), "# Local menu\n").unwrap();
+    fs::write(
+        installed.join("settings.toml"),
+        format!(
+            "{}\n[retention]\nadditional_configs = ['../trial/boot/alternate.conf']\n",
+            settings(&installed)
+        ),
+    )
+    .unwrap();
+    let mut inventory = String::from("[assets]\n");
+    let files = [b"retained wallpaper", b"obsolete wallpaper"].map(|contents| {
+        let digest = hash_bytes(contents).to_string();
+        let path = format!("EFI/Bootsmith/Media/{digest}.qoi");
+        fs::write(boot.join(&path), contents).unwrap();
+        inventory.push_str(&format!("{path:?} = {digest:?}\n"));
+        path
+    });
+    fs::write(boot.join(".limine-bootsmith.assets.toml"), inventory).unwrap();
+    fs::write(
+        boot.join("alternate.conf"),
+        format!("wallpaper: boot():/{}\n", files[0]),
+    )
+    .unwrap();
+
+    success(
+        command(&installed)
+            .env("LIMINE_BOOTSMITH_OUTPUT_DIR", &output)
+            .args(["cleanup", "--complete-inventory"])
+            .output()
+            .unwrap(),
+    );
+    assert!(boot.join(&files[0]).exists());
+    assert!(!boot.join(&files[1]).exists());
+}
+
+#[test]
+fn moving_the_first_entry_updates_the_menu_without_diagnostics() {
+    let temp = tempfile::tempdir().unwrap();
+    let boot = temp.path();
+    fs::write(boot.join("limine.conf"), "remember_last_entry: yes\n/One\nprotocol: linux\npath: boot():/one\n/Two\nprotocol: linux\npath: boot():/two\n").unwrap();
+    for flags in [&["--dry-run"][..], &[]] {
+        let output = command(boot)
+            .args(["menu", "move", "Two", "--before", "One", "--json"])
+            .args(flags)
+            .output()
+            .unwrap();
+        assert!(output.status.success());
+        assert!(output.stderr.is_empty());
+        assert_eq!(
+            json(&output)["result"]["implicit_default_changed"],
+            serde_json::json!([TARGET])
+        );
+    }
+}
+
+#[test]
+fn cleanup_summarizes_retained_artifacts_and_checks_confirmed_inventory() {
+    let temp = tempfile::tempdir().unwrap();
+    let boot = temp.path();
+    fs::create_dir_all(boot.join("EFI/Bootsmith/Media")).unwrap();
+    let mut inventory = String::from("[assets]\n");
+    let mut paths = Vec::new();
+    for contents in [b"active wallpaper", b"unused wallpaper"] {
+        let digest = hash_bytes(contents).to_string();
+        let relative = format!("EFI/Bootsmith/Media/{digest}.qoi");
+        fs::write(boot.join(&relative), contents).unwrap();
+        inventory.push_str(&format!("{relative:?} = {digest:?}\n"));
+        paths.push(relative);
+    }
+    fs::write(boot.join(".limine-bootsmith.assets.toml"), inventory).unwrap();
+    fs::write(
+        boot.join("limine.conf"),
+        format!("wallpaper: boot():/{}\n", paths[0]),
+    )
+    .unwrap();
+
+    let preview = command(boot)
+        .args(["cleanup", "--dry-run", "--details", "--color", "always"])
+        .output()
+        .unwrap();
+    assert!(preview.stderr.is_empty());
+    let rendered = success(preview);
+    assert!(rendered.contains('\u{1b}'));
+    assert!(rendered.contains("No files eligible for cleanup"));
+    assert!(rendered.contains("Artifacts used by retained boot menus  1"));
+    assert!(rendered.contains("Awaiting inventory confirmation"));
+    assert!(!paths.iter().any(|path| rendered.contains(path)));
+
+    let checked = json(
+        &command(boot)
+            .args(["cleanup", "--dry-run", "--complete-inventory", "--json"])
+            .output()
+            .unwrap(),
+    );
+    assert_eq!(
+        checked["result"]["artifacts"],
+        serde_json::json!([boot.join(&paths[1])])
+    );
+    assert!(paths.iter().all(|path| boot.join(path).exists()));
+
+    success(
+        command(boot)
+            .args(["cleanup", "--complete-inventory"])
+            .output()
+            .unwrap(),
+    );
+    assert!(boot.join(&paths[0]).exists());
+    assert!(!boot.join(&paths[1]).exists());
+}
+
+#[test]
+fn cli_lists_locates_repairs_and_edits_entries() {
+    let temp = tempfile::tempdir().unwrap();
+    let boot = temp.path();
+    let config = boot.join("limine.conf");
+    let stored = b"\x1f\x8b\x08stored bytes include the compression header";
+    fs::write(boot.join("vmlinuz.gz"), stored).unwrap();
+    fs::write(
+        &config,
+        "/Arch\n  protocol: linux\n  path: $boot():/vmlinuz.gz#broken\n  cmdline: quiet\n",
+    )
+    .unwrap();
+
+    let listed = success(command(boot).arg("list").output().unwrap());
+    assert!(listed.contains("Arch  [linux]  Arch"));
+    let resolved = success(
+        command(boot)
+            .args(["show", "Arch", "--resolve"])
+            .output()
+            .unwrap(),
+    );
+    assert!(resolved.contains(boot.join("vmlinuz.gz").to_str().unwrap()));
+    success(
+        command(boot)
+            .args(["checksums", "refresh", "Arch"])
+            .output()
+            .unwrap(),
+    );
+    let updated = fs::read_to_string(&config).unwrap();
+    assert!(updated.contains(&format!("vmlinuz.gz#{}", hash_bytes(stored))));
+    success(
+        command(boot)
+            .args(["checksums", "clear", "Arch"])
+            .output()
+            .unwrap(),
+    );
+    assert!(
+        fs::read_to_string(&config)
+            .unwrap()
+            .contains("path: $boot():/vmlinuz.gz\n")
+    );
+
+    fs::write(boot.join("new-vmlinuz"), b"replacement kernel").unwrap();
+    success(
+        command(boot)
+            .args(["edit", "Arch", "--file", "boot():/new-vmlinuz"])
+            .output()
+            .unwrap(),
+    );
+    let updated = fs::read_to_string(&config).unwrap();
+    assert!(updated.contains("path: boot():/new-vmlinuz\n"));
+    assert!(updated.contains("cmdline: quiet\n"));
+    let mut shell = [0; 200];
+    shell[..2].copy_from_slice(b"MZ");
+    shell[0x3c..0x40].copy_from_slice(&0x40u32.to_le_bytes());
+    shell[0x40..0x44].copy_from_slice(b"PE\0\0");
+    shell[0x44..0x46].copy_from_slice(&0x8664u16.to_le_bytes());
+    shell[0x54..0x56].copy_from_slice(&112u16.to_le_bytes());
+    shell[0x58..0x5a].copy_from_slice(&0x20bu16.to_le_bytes());
+    shell[0x9c] = 10;
+    fs::write(boot.join("shell.efi"), shell).unwrap();
+    success(
+        command(boot)
+            .args(["add", "Shell", "--efi", "boot():/shell.efi"])
+            .output()
+            .unwrap(),
+    );
+    success(command(boot).args(["remove", "Shell"]).output().unwrap());
+    assert_eq!(fs::read_to_string(config).unwrap(), updated);
+}
+
+#[test]
+fn arch_hook_rejects_an_unmounted_esp_before_creating_a_lock_or_staging_builds() {
+    let temp = tempfile::tempdir().unwrap();
+    let boot = temp.path();
+    let config = boot.join("limine.conf");
+    let store = boot.join("kernels");
+    fs::write(&config, "# Stale file beneath the mountpoint\n").unwrap();
+    fs::write(boot.join("settings.toml"), format!(
+        "loader = \"BOOTX64.EFI\"\n{}\n[esp]\nfilesystem_uuid = \"1234-ABCD\"\n\n[hook]\ngenerator = \"mkinitcpio\"\nproducer_store = {:?}\n",
+        settings(boot), store
+    )).unwrap();
+    let output = command(boot)
+        .args(["hook", "rebuild", "--json"])
+        .output()
+        .unwrap();
+    assert!(!output.status.success());
+    assert!(
+        String::from_utf8_lossy(&output.stderr).contains("1234-ABCD")
+            || String::from_utf8_lossy(&output.stdout).contains("1234-ABCD")
+    );
+    assert_eq!(
+        fs::read_to_string(config).unwrap(),
+        "# Stale file beneath the mountpoint\n"
+    );
+    assert!(!boot.join(".limine-bootsmith.lock").exists());
+    assert!(!store.exists());
+}
+
+#[test]
+fn settings_types_are_checked_before_discovery_or_writing() {
+    let temp = tempfile::tempdir().unwrap();
+    let file = temp.path().join("settings.toml");
+    let binary = env!("CARGO_BIN_EXE_limine-bootsmith");
+    for (input, field) in [
+        (
+            "[retention]\nminimum_free_bytes=1\nkeep_previous=1\ncomplete_inventory=1",
+            "bool",
+        ),
+        (
+            "[retention]\nminimum_free_bytes=1\nkeep_previous=1\ncomplete_inventory=\"false\"",
+            "bool",
+        ),
+        ("[hook]\njobs=1.5", "jobs"),
+        ("[hook]\nunknown=true", "unknown"),
+        (
+            "[kernels.linux.generators.vendor-initrd]\ncmdline=\"quiet\"",
+            "unknown generator",
+        ),
+        (
+            "[kernels.linux]\ncmdline=\"quiet\"\ncmdline_append=\"rw\"",
+            "use cmdline.append",
+        ),
+        (
+            "[limine.files]\nwallpaper='wallpaper.png'",
+            "directly in [limine]",
+        ),
+        (
+            "[limine]\nwallpaper='asset:missing'",
+            "undefined asset:missing",
+        ),
+        (
+            "[limine]\nwallpaper='booot():/wallpaper.png'",
+            "invalid Limine URI",
+        ),
+    ] {
+        fs::write(&file, input).unwrap();
+        let output = Command::new(binary)
+            .arg("--settings")
+            .arg(&file)
+            .args(["update", "--dry-run", "--generator", "booster"])
+            .output()
+            .unwrap();
+        assert!(!output.status.success());
+        let error = String::from_utf8_lossy(&output.stderr);
+        assert!(error.contains(field), "{input} produced {error}");
+        assert!(!error.contains("SMBIOS"));
+    }
+    fs::write(
+        &file,
+        r#"
+[hook.kernel_generators]
+"linux-lts.1+test" = ["booster"]
+[menu]
+kernel_order = []
+[kernels."linux-lts.1+test"]
+cmdline.append = "quiet"
+"#,
+    )
+    .unwrap();
+    success(
+        Command::new(binary)
+            .arg("--settings")
+            .arg(&file)
+            .args(["check", "--config", "-", "--syntax-only"])
+            .stdin(Stdio::null())
+            .output()
+            .unwrap(),
+    );
+    let missing = Command::new(binary)
+        .arg("--settings")
+        .arg(temp.path().join("absent.toml"))
+        .args(["update", "--dry-run"])
+        .output()
+        .unwrap();
+    assert!(!missing.status.success());
+    assert!(String::from_utf8_lossy(&missing.stderr).contains("No such file"));
+}
+
+#[test]
+fn relative_and_absolute_settings_use_the_same_retention_paths() {
+    let temp = tempfile::tempdir().unwrap();
+    let base = temp.path().join("host");
+    fs::create_dir_all(base.join("esp/host/esp")).unwrap();
+    fs::write(base.join("esp/limine.conf"), "# Current config\n").unwrap();
+    fs::write(base.join("esp/alternate.conf"), "# Valid alternate\n").unwrap();
+    fs::write(base.join("esp/host/esp/alternate.conf"), "///Decoy\n").unwrap();
+    let settings = base.join("settings.toml");
+    fs::write(
+        &settings,
+        format!(
+            r#"
+boot = "esp"
+config = "esp/limine.conf"
+targets = ["{TARGET}"]
+
+[retention]
+keep_previous = 1
+complete_inventory = true
+additional_configs = ["esp/alternate.conf"]
+pinned_backups = ["esp/pinned-pair"]
+"#
+        ),
+    )
+    .unwrap();
+    let run = |settings: &Path| {
+        Command::new(env!("CARGO_BIN_EXE_limine-bootsmith"))
+            .current_dir(temp.path())
+            .arg("--settings")
+            .arg(settings)
+            .args(["maintenance", "prune", "--dry-run", "--json"])
+            .output()
+            .unwrap()
+    };
+    let relative = run(Path::new("host/settings.toml"));
+    let absolute = run(&settings);
+    assert_eq!(success(relative), success(absolute));
+}
+
+#[test]
+fn inspection_selectors_colors_usage_and_preview_are_safe() {
+    use std::io::Read;
+    let temp = tempfile::tempdir().unwrap();
+    let boot = temp.path();
+    let config = boot.join("limine.conf");
+    let source = "/A\nprotocol: linux\nif_fw_type: bios\npath: boot():/hidden\n/A\nprotocol: linux\npath: boot():/visible\n";
+    fs::write(&config, source).unwrap();
+    let lock = boot.join(".limine-bootsmith.lock");
+    // A non-regular lock would reject any writer open.
+    fs::create_dir(&lock).unwrap();
+    let result = command(boot)
+        .args(["list", "--json", "--color", "always"])
+        .output()
+        .unwrap();
+    assert!(result.status.success());
+    assert!(result.stderr.is_empty());
+    let data = json(&result);
+    assert_eq!(data["result"]["entries"][0]["visibility"], "hidden");
+    assert_eq!(
+        data["result"]["entries"][0]["selector"],
+        serde_json::Value::Null
+    );
+    assert_eq!(data["result"]["entries"][1]["selector"], "A");
+    assert!(
+        success(
+            command(boot)
+                .args(["list", "--color", "always"])
+                .output()
+                .unwrap()
+        )
+        .contains('\x1b')
+    );
+    assert!(
+        !success(
+            command(boot)
+                .env("NO_COLOR", "1")
+                .arg("list")
+                .output()
+                .unwrap()
+        )
+        .contains('\x1b')
+    );
+    let result = command(boot)
+        .args(["show", "A", "--resolve", "--json"])
+        .output()
+        .unwrap();
+    assert_eq!(result.status.code(), Some(1));
+    assert_eq!(json(&result)["error"]["code"], "unresolved_file");
+
+    let journal = boot.join(".limine-bootsmith.enrollment");
+    let binary = boot.join("BOOTX64.EFI");
+    fs::write(&binary, "previous image").unwrap();
+    fs::write(&journal, "pending enrollment").unwrap();
+    let result = command(boot).args(["list", "--json"]).output().unwrap();
+    assert_eq!(result.status.code(), Some(1));
+    assert_eq!(json(&result)["error"]["code"], "recovery_pending");
+    assert_eq!(fs::read_to_string(&config).unwrap(), source);
+    assert_eq!(fs::read_to_string(&binary).unwrap(), "previous image");
+    assert_eq!(fs::read_to_string(&journal).unwrap(), "pending enrollment");
+
+    fs::remove_dir(&lock).unwrap();
+    fs::remove_file(journal).unwrap();
+    for args in [
+        &[
+            "edit",
+            "A",
+            "--title",
+            "B",
+            "--allow-default-change",
+            "--clear-default",
+        ][..],
+        &["menu", "timeout", "3", "--select-default", "A"],
+        &["checksums", "clear"],
+        &[
+            "show",
+            "A",
+            "--id",
+            "1234567890abcdef1234567890abcdef/linux",
+        ],
+        &[
+            "add",
+            "B",
+            "--efi",
+            "boot():/file",
+            "--initrd",
+            "boot():/initrd",
+        ],
+    ] {
+        let response = command(boot).args(args).arg("--json").output().unwrap();
+        assert_eq!(
+            response.status.code(),
+            Some(2),
+            "{args:?} {}",
+            String::from_utf8_lossy(&response.stderr)
+        );
+        assert!(response.stdout.is_empty());
+    }
+    let result = command(boot)
+        .args(["edit", "A", "--title", "B", "--dry-run", "--json"])
+        .output()
+        .unwrap();
+    assert!(
+        result.status.success(),
+        "{}",
+        String::from_utf8_lossy(&result.stderr)
+    );
+    assert_eq!(json(&result)["result"]["would_change"], true);
+    assert_eq!(fs::read_to_string(&config).unwrap(), source);
+    assert!(!lock.exists());
+
+    let help = success(command(boot).arg("--help").output().unwrap());
+    assert!(help.contains("show") && help.contains("maintenance") && !help.contains("hook"));
+    let help = success(
+        command(boot)
+            .args(["menu", "module", "--help"])
+            .output()
+            .unwrap(),
+    );
+    assert!(help.contains("--index"));
+    let mut process = command(boot)
+        .arg("list")
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut output = process.stdout.take().unwrap();
+    let mut byte = [0; 1];
+    output.read_exact(&mut byte).unwrap();
+    drop(output);
+    assert!(process.wait_with_output().unwrap().status.success());
+}
+
+#[test]
+fn cli_previews_and_replays_an_independent_manifest_by_file_and_stdin() {
+    use std::io::Write;
+
+    let temp = tempfile::tempdir().unwrap();
+    let boot = temp.path();
+    let config = boot.join("limine.conf");
+    fs::write(&config, "# manual text\n").unwrap();
+    fs::write(boot.join("vmlinuz"), b"imported kernel").unwrap();
+    let manifest = format!(
+        r#"
+version = 1
+owner = "1234567890abcdef1234567890abcdef"
+title = "Independent"
+[[entries]]
+key = {{ id = "kernel", variant = "normal" }}
+title = "Manual import"
+targets = ["{TARGET}"]
+boot = {{ type = "linux", kernel = {{ path = "vmlinuz", digest = "{}" }} }}
+"#,
+        hash_bytes(b"imported kernel")
+    );
+    let file = boot.join("kernel.toml");
+    fs::write(&file, &manifest).unwrap();
+    let preview = command(boot)
+        .arg("deploy")
+        .arg(&file)
+        .args(["--dry-run", "--json"])
+        .output()
+        .unwrap();
+    assert!(
+        preview.status.success(),
+        "{}",
+        String::from_utf8_lossy(&preview.stderr)
+    );
+    assert_eq!(json(&preview)["result"]["would_change"], true);
+    assert!(!boot.join(".limine-bootsmith.lock").exists());
+    assert_eq!(fs::read_to_string(&config).unwrap(), "# manual text\n");
+    let mut process = command(boot)
+        .current_dir(boot)
+        .args(["deploy", "-", "--json"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    process
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(manifest.as_bytes())
+        .unwrap();
+    let applied = process.wait_with_output().unwrap();
+    assert!(
+        applied.status.success(),
+        "{}",
+        String::from_utf8_lossy(&applied.stderr)
+    );
+    assert_eq!(json(&applied)["result"]["changed"], true);
+    let active = fs::read(&config).unwrap();
+    let second = command(boot)
+        .arg("deploy")
+        .arg(file)
+        .arg("--json")
+        .output()
+        .unwrap();
+    assert!(
+        second.status.success(),
+        "{}",
+        String::from_utf8_lossy(&second.stderr)
+    );
+    assert_eq!(json(&second)["result"]["changed"], false);
+    assert_eq!(active, fs::read(&config).unwrap());
+    let owner = "1234567890abcdef1234567890abcdef/kernel";
+    success(
+        command(boot)
+            .args(["edit", "--id", owner, "--title", "Renamed"])
+            .output()
+            .unwrap(),
+    );
+    let show = command(boot)
+        .args(["show", "--id", owner, "--json"])
+        .output()
+        .unwrap();
+    assert_eq!(json(&show)["result"]["title"], "Renamed");
+}
+
+#[test]
+fn listed_paths_round_trip_through_escapes_and_collapsed_directories() {
+    let temp = tempfile::tempdir().unwrap();
+    let boot = temp.path();
+    let config = boot.join("alternate.conf");
+    fs::write(
+        &config,
+        concat!(
+            "/Group/sub\n//Dup#tag\nprotocol: efi\npath: boot():/hidden\n",
+            "//Dup#tag\nprotocol: linux\npath: boot():/one\n",
+            "//Dup#tag\nprotocol: linux\npath: boot():/two\n",
+            "/-Leading option\nprotocol: linux\npath: boot():/three\n",
+        ),
+    )
+    .unwrap();
+    let target = "BIOS/x86-64/ia-32";
+    let listed = command(boot)
+        .args(["list", "--json", "--target", target, "--config"])
+        .arg(&config)
+        .output()
+        .unwrap();
+    let data = json(&listed);
+    let entries = data["result"]["entries"].as_array().unwrap();
+    assert_eq!(entries[1]["selector"], serde_json::Value::Null);
+    for (index, uri) in [(2, "boot():/one"), (3, "boot():/two"), (4, "boot():/three")] {
+        let path = entries[index]["selector"].as_str().unwrap();
+        let show = command(boot)
+            .args(["show", path, "--json", "--target", target, "--config"])
+            .arg(&config)
+            .output()
+            .unwrap();
+        assert_eq!(json(&show)["result"]["files"][0]["uri"], uri);
+    }
+    assert_eq!(entries[3]["selector"], r"Group\/sub/Dup\#tag#1");
+    assert_eq!(entries[4]["selector"], r"\-Leading option");
+    assert!(!boot.join(".limine-bootsmith.lock").exists());
+}
+
+#[test]
+fn enrollment_preview_annotates_the_candidate_without_writing() {
+    let temp = tempfile::tempdir().unwrap();
+    let boot = temp.path();
+    let config = boot.join("limine.conf");
+    fs::write(&config, "# before\n").unwrap();
+    let binary = boot.join("BOOTX64.EFI");
+    fs::write(
+        &binary,
+        format!(
+            "EFI data++CONFIG_B2SUM_SIGNATURE++{}signed",
+            "0".repeat(128)
+        ),
+    )
+    .unwrap();
+    fs::write(boot.join("vmlinuz"), b"working kernel").unwrap();
+    fs::write(
+        boot.join("settings.toml"),
+        format!(
+            r#"
+{}
+[enrollment]
+binary = "BOOTX64.EFI"
+unsigned_image = "unused.efi"
+key = "unused.key"
+certificate = "unused.crt"
+"#,
+            settings(boot)
+        ),
+    )
+    .unwrap();
+    let result = command(boot)
+        .args([
+            "add",
+            "Linux",
+            "--kernel",
+            "boot():/vmlinuz",
+            "--dry-run",
+            "--json",
+            "--color",
+            "never",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(result.status.code(), Some(1));
+    let out = json(&result);
+    assert_eq!(out["error"]["code"], "enrollment_reference");
+    assert_eq!(out["error"]["target"], TARGET);
+    let diagnostics = String::from_utf8(result.stderr).unwrap();
+    assert!(
+        diagnostics.contains("candidate configuration")
+            && diagnostics.contains("path: boot():/vmlinuz")
+    );
+    assert!(!diagnostics.contains('\x1b'));
+    assert_eq!(fs::read_to_string(config).unwrap(), "# before\n");
+    assert!(!boot.join(".limine-bootsmith.lock").exists());
+}
+
+#[test]
+fn human_publication_handles_non_utf8_rollback_paths() {
+    use std::ffi::OsString;
+    use std::os::unix::ffi::OsStringExt;
+
+    let temp = tempfile::tempdir().unwrap();
+    let boot = temp.path().join(OsString::from_vec(b"boot-\xff".to_vec()));
+    fs::create_dir(&boot).unwrap();
+    let current = "/Linux\nprotocol: linux\npath: boot():/vmlinuz\n";
+    fs::write(boot.join("limine.conf"), current).unwrap();
+    fs::write(
+        boot.join("settings.toml"),
+        format!("boot = \".\"\nconfig = \"limine.conf\"\ntargets = [{TARGET:?}]\n"),
+    )
+    .unwrap();
+    let output = success(
+        command(&boot)
+            .args(["edit", "Linux", "--title", "Renamed"])
+            .output()
+            .unwrap(),
+    );
+    assert!(output.contains("Published deployment."));
+    assert!(output.contains("Rollback config") && output.contains("boot-�"));
+    assert!(
+        fs::read_to_string(boot.join("limine.conf"))
+            .unwrap()
+            .starts_with("/Renamed\n")
+    );
+    assert_eq!(
+        fs::read_to_string(
+            fs::read_dir(boot.join(".limine-bootsmith-backups"))
+                .unwrap()
+                .map(Result::unwrap)
+                .find(|entry| entry.file_type().unwrap().is_dir())
+                .unwrap()
+                .path()
+                .join("limine.conf")
+        )
+        .unwrap(),
+        current
+    );
+}
+
+#[test]
+fn dry_run_and_apply_both_check_the_esp_reserve() {
+    let temp = tempfile::tempdir().unwrap();
+    let boot = temp.path();
+    let current = "/Linux\nprotocol: linux\npath: boot():/vmlinuz\n";
+    fs::write(boot.join("limine.conf"), current).unwrap();
+    fs::write(
+        boot.join("settings.toml"),
+        format!(
+            "{}\n[retention]\nminimum_free_bytes = 9000000000000000000\nkeep_previous = 1\n",
+            settings(boot),
+        ),
+    )
+    .unwrap();
+    for flags in [&["--dry-run"][..], &[]] {
+        let output = command(boot)
+            .args(["edit", "Linux", "--title", "New", "--json"])
+            .args(flags)
+            .output()
+            .unwrap();
+        assert_eq!(output.status.code(), Some(1));
+        assert_eq!(json(&output)["error"]["code"], "insufficient_space");
+        assert_eq!(
+            fs::read_to_string(boot.join("limine.conf")).unwrap(),
+            current
+        );
+        assert!(!boot.join(".limine-bootsmith-backups").exists());
+    }
+}
+
+#[test]
+fn update_preview_rejects_uki_with_a_bios_target_before_building() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let temp = tempfile::tempdir().unwrap();
+    let boot = temp.path();
+    let modules = boot.join("modules/6.1");
+    fs::create_dir_all(&modules).unwrap();
+    fs::write(modules.join("pkgbase"), "linux\n").unwrap();
+    fs::write(modules.join("vmlinuz"), b"fixture").unwrap();
+    fs::write(modules.join("modules.builtin"), b"fixture").unwrap();
+    fs::write(boot.join("limine.conf"), "# unchanged\n").unwrap();
+    fs::write(boot.join("cmdline"), "root=UUID=fixture\n").unwrap();
+    let pacman = boot.join("pacman");
+    fs::write(
+        &pacman,
+        b"#!/bin/sh\ntest \"$1\" = -Ql && printf 'linux %s/pkgbase\\n' \"$FIXTURE_MODULES\"\n",
+    )
+    .unwrap();
+    fs::set_permissions(&pacman, fs::Permissions::from_mode(0o755)).unwrap();
+    fs::write(
+        boot.join("settings.toml"),
+        r#"
+boot = "."
+config = "limine.conf"
+loader = "BOOTX64.EFI"
+targets = ["UEFI/x86-64/x86-64", "BIOS/x86-64/ia-32"]
+[esp]
+filesystem_uuid = "1234-ABCD"
+[hook]
+generator = "dracut"
+group = "Fixture"
+modules = "modules"
+machine = "1234567890abcdef1234567890abcdef"
+producer_store = "store"
+[hook.uki]
+cmdline_file = "cmdline"
+"#,
+    )
+    .unwrap();
+    let output = command(boot)
+        .env("PATH", boot)
+        .env("FIXTURE_MODULES", &modules)
+        .args(["update", "--dry-run", "--json"])
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(1));
+    assert_eq!(json(&output)["error"]["code"], "uki_on_bios");
+    assert!(!boot.join(".limine-bootsmith.lock").exists());
+    assert!(!boot.join("store").exists());
+}
+
+#[test]
+fn show_and_check_share_effective_firmware_and_directory_options() {
+    let temp = tempfile::tempdir().unwrap();
+    let boot = temp.path();
+    fs::write(
+        boot.join("limine.conf"),
+        concat!(
+            "timeout: no\n/Group\nprotocol: linux\nif_fw_type: BIOS\ncmdline: ignored\n",
+            "//Firmware\nprotocol: efi_boot_entry\nentry: Useful Firmware Name\nentry: shadowed\n",
+        ),
+    )
+    .unwrap();
+    let run = |operation, selector| {
+        let output = command(boot)
+            .args([operation, selector, "--json"])
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        json(&output)
+    };
+    let firmware = run("show", "Group/Firmware");
+    let options = firmware["result"]["options"].as_array().unwrap();
+    assert!(
+        options
+            .iter()
+            .any(|option| option["key"] == "entry" && option["value"] == "Useful Firmware Name")
+    );
+    assert!(options.iter().all(|option| option["value"] != "shadowed"));
+    let folder = run("show", "Group");
+    assert_eq!(folder["result"]["options"], serde_json::json!([]));
+    assert!(folder["result"]["command_line"].is_null());
+    let output = command(boot).args(["check", "--json"]).output().unwrap();
+    assert!(output.status.success());
+    assert_eq!(
+        json(&output)["result"]["counts"],
+        serde_json::json!({"warnings": 4, "errors": 0})
+    );
+}
+
+#[test]
+fn refresh_updates_hashes_without_applying_global_settings_or_replacing_files() {
+    let temp = tempfile::tempdir().unwrap();
+    let boot = temp.path();
+    let file = boot.join("old-managed-name");
+    let wallpaper = boot.join("background.qoi");
+    let config = boot.join("limine.conf");
+    fs::write(&file, b"edited bytes").unwrap();
+    fs::write(&wallpaper, b"wallpaper bytes").unwrap();
+    let before = format!(
+        "timeout: 4\nwallpaper: boot():/background.qoi\n/Linux\nprotocol: linux\npath: boot():/old-managed-name#{}\n",
+        hash_bytes(b"old bytes")
+    );
+    fs::write(&config, &before).unwrap();
+    fs::write(
+        boot.join("settings.toml"),
+        format!("{}\n[limine]\ntimeout = 11\n", settings(boot)),
+    )
+    .unwrap();
+    let preview = command(boot)
+        .args(["refresh", "--role", "kernel", "--dry-run", "--json"])
+        .output()
+        .unwrap();
+    assert!(
+        preview.status.success(),
+        "{}",
+        String::from_utf8_lossy(&preview.stderr)
+    );
+    let candidate = json(&preview)["result"]["candidate_config"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    assert!(candidate.contains(&format!("old-managed-name#{}", hash_bytes(b"edited bytes"))));
+    assert!(candidate.contains("wallpaper: boot():/background.qoi\n"));
+    assert_eq!(fs::read_to_string(&config).unwrap(), before);
+    let output = command(boot)
+        .args(["refresh", "--color", "always", "--json"])
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(json(&output)["result"]["changed"], true);
+    let updated = fs::read_to_string(config).unwrap();
+    assert!(updated.starts_with("timeout: 4\n"));
+    assert!(updated.contains(&format!(
+        "wallpaper: boot():/background.qoi#{}",
+        hash_bytes(b"wallpaper bytes")
+    )));
+    assert!(updated.contains(&format!(
+        "path: boot():/old-managed-name#{}",
+        hash_bytes(b"edited bytes")
+    )));
+    assert_eq!(fs::read(file).unwrap(), b"edited bytes");
+    assert_eq!(fs::read(wallpaper).unwrap(), b"wallpaper bytes");
+}

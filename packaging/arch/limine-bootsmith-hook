@@ -1,0 +1,14 @@
+#!/usr/bin/bash
+set -euo pipefail
+
+if [[ $1 == refresh-packages ]]; then
+    phase=bootstrap
+    while IFS= read -r target; do
+        case "$target" in
+            limine|limine-git|cachyos-recovery|cachyos-recovery-legacy) phase=update-menu ;;
+        esac
+    done
+    exec /usr/bin/limine-bootsmith hook "$phase"
+fi
+
+exec /usr/bin/limine-bootsmith hook "$1"

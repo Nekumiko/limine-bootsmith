@@ -1,0 +1,13 @@
+[Trigger]
+Type = Path
+Operation = Remove
+Target = usr/lib/modules/*/modules.builtin
+Target = usr/lib/modules/*/pkgbase
+Target = usr/lib/modules/*/vmlinuz
+
+[Action]
+Description = Recording Limine managed kernel removals
+When = PreTransaction
+Exec = /usr/share/libalpm/scripts/limine-bootsmith-hook capture-removals
+NeedsTargets
+AbortOnFail

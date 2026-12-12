@@ -1,0 +1,60 @@
+# SPDX-FileCopyrightText: mkinitcpio contributors
+# SPDX-License-Identifier: GPL-2.0-only
+#
+# Adapted by Nekomiko on 2026-12-11 from mkinitcpio 42.2 to invoke Bootsmith
+# and add generator, kernel metadata, and microcode triggers.
+
+[Trigger]
+Type = Path
+Operation = Install
+Operation = Upgrade
+Operation = Remove
+Target = usr/lib/initcpio/*
+Target = usr/lib/booster/*
+Target = usr/lib/dracut/*
+Target = usr/lib/firmware/*
+Target = usr/lib/modules/*/extramodules/
+Target = usr/lib/modules/*/extramodules/*
+Target = usr/src/*/dkms.conf
+Target = usr/lib/systemd/systemd
+Target = usr/lib/systemd/systemd-udevd
+Target = usr/bin/cryptsetup
+Target = usr/bin/lvm
+Target = usr/bin/mdadm
+Target = usr/bin/pdata_tools
+Target = usr/lib/libcryptsetup.so
+Target = usr/lib/libp11-kit.so
+Target = usr/lib/libpcsclite.so
+Target = usr/lib/modprobe.d/
+
+[Trigger]
+Type = Path
+Operation = Install
+Operation = Upgrade
+Target = usr/lib/modules/*/vmlinuz
+Target = usr/lib/modules/*/modules.builtin
+Target = usr/lib/modules/*/pkgbase
+
+[Trigger]
+Type = Package
+Operation = Install
+Operation = Upgrade
+Target = mkinitcpio
+Target = mkinitcpio-git
+Target = booster
+Target = dracut
+Target = dracut-ng
+Target = amd-ucode
+Target = intel-ucode
+
+[Trigger]
+Type = Package
+Operation = Remove
+Target = amd-ucode
+Target = intel-ucode
+
+[Action]
+Description = Building initramfs images and updating Limine entries
+When = PostTransaction
+Exec = /usr/share/libalpm/scripts/limine-bootsmith-hook rebuild
+NeedsTargets

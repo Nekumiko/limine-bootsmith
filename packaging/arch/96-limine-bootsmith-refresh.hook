@@ -1,0 +1,26 @@
+[Trigger]
+Type = Package
+Operation = Install
+Target = limine-bootsmith
+Target = limine-bootsmith-hooks
+
+[Trigger]
+Type = Package
+Operation = Install
+Operation = Upgrade
+Target = limine
+Target = limine-git
+Target = cachyos-recovery
+Target = cachyos-recovery-legacy
+
+[Trigger]
+Type = Package
+Operation = Remove
+Target = cachyos-recovery
+Target = cachyos-recovery-legacy
+
+[Action]
+Description = Updating Limine loader and installed recovery entries
+When = PostTransaction
+Exec = /usr/share/libalpm/scripts/limine-bootsmith-hook refresh-packages
+NeedsTargets

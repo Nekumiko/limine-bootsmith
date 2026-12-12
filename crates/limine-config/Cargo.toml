@@ -1,0 +1,12 @@
+[package]
+name = "limine-config"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "Lossless parsing, semantic inspection, and editing of Limine boot configuration"
+
+[dependencies]
+thiserror.workspace = true
+rowan = "0.17.0"
+hex.workspace = true

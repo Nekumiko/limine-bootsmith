@@ -1,0 +1,114 @@
+[hook]
+generator = "mkinitcpio"
+
+# Set generator to "booster" or "dracut" to use one of those builders. You
+# can omit it when exactly one supported generator is on PATH. To build with
+# multiple generators, remove generator above and use the ordered list below.
+# generators = ["mkinitcpio", "booster"]
+
+# Bootsmith reads /etc/kernel/cmdline by default. Override it here if this
+# installation needs a different command line. Replace the root UUID.
+# cmdline = "root=UUID=REPLACE_WITH_ROOT_UUID rw"
+
+# Reference an early image already on the boot volume with a Limine URI.
+# Use a plain path to copy the image from the host. List early images in load
+# order. Bootsmith puts them before any initrd= images and the generated initramfs.
+# early_initrds = ["boot():/intel-ucode.img"]
+
+# Build fallback images for these package bases. For every kernel, use
+# fallback = true instead of fallback_kernels.
+# fallback_kernels = ["linux-lts"]
+
+# Set the directory title for this machine's kernels. It defaults to the OS
+# name from /etc/os-release.
+# group = "Arch Linux"
+
+# Cap concurrent image builds if the generators compete for RAM or disk space.
+# jobs = 2
+
+# Override the generator list for one kernel package base.
+# [hook.kernel_generators]
+# linux-lts = ["booster"]
+
+# Use a UKI when all configured targets are UEFI with the same CPU and loader
+# architectures. Choose one command-line source. The example uses /etc/kernel/cmdline.
+# To read a different file, replace system_cmdline with cmdline_file. To use
+# hook.cmdline, omit both UKI source keys.
+# [hook.uki]
+# system_cmdline = true
+
+# Set these together to sign UKIs with a separate key. Otherwise Bootsmith
+# uses the enrollment signer when configured.
+# [uki_signing]
+# key = "/etc/secureboot/uki.key"
+# certificate = "/etc/secureboot/uki.crt"
+
+# Explicit ESP binding for a layout that Bootsmith cannot discover.
+# Copy these assignments above [hook] because they are top-level keys.
+# Use the mounted ESP path, its actual partition number, the loader and config
+# paths, and every firmware/CPU/loader target that uses this config.
+# boot = "/boot"
+# config = "/boot/EFI/limine/limine.conf"
+# loader = "/boot/EFI/limine/limine_x64.efi"
+# targets = ["UEFI/x86-64/x86-64"]
+# partition = 1
+
+# Enable this table with the explicit binding. Use the FAT filesystem UUID
+# for filesystem_uuid. Add partition_uuid if you also want to pin the GPT
+# partition identity.
+# [esp]
+# filesystem_uuid = "1234-ABCD"
+# partition_uuid = "736b5698-5ae1-4dff-be2c-ef8f44a61c52"
+
+# Bind a second mounted partition if your config refers to files on it.
+# Use Limine's drive and partition numbers. Add guids or label for aliases
+# used by guid(...) or filesystem-label URIs in the config.
+# [[volumes]]
+# root = "/mnt/other-boot-volume"
+# drive = 1
+# partition = 2
+
+# Reserve free space beyond the peak staging requirement (default 64 MiB).
+# Keep more than two prior menu generations or pin a generation directory.
+# [retention]
+# minimum_free_bytes = 134217728
+# keep_previous = 4
+# pinned_backups = ["/boot/EFI/limine/.limine-bootsmith-backups/REPLACE_WITH_GENERATION"]
+
+# List every other menu that can reference the managed files and bind its
+# volumes before enabling shared-file cleanup. Check the planned removals with
+# limine-bootsmith cleanup --dry-run --details --complete-inventory first.
+# additional_configs = ["/boot/alternate.conf"]
+# complete_inventory = true
+
+# Put specific kernel package bases or menu groups first.
+# [menu]
+# kernel_order = ["linux-lts", "linux"]
+# group_order = ["Arch Linux", "Other operating systems"]
+
+# Override global options in limine.conf. Removing an override restores the
+# original line. A Limine URI points to an existing file on a boot volume.
+# A relative host path is resolved from the directory containing this file.
+# [limine]
+# timeout = 5
+# wallpaper = "boot():/themes/background.png"
+# term_font = "theme/cp437.bin"
+
+# Copy a rescue EFI image from the host and add an entry managed by settings.
+# [entries.rescue]
+# title = "Rescue utilities"
+# efi = "/usr/share/boot-images/rescue.efi"
+
+# Append to the shared command line for a kernel package base. Use a scalar
+# cmdline instead to replace the entire line for that kernel.
+# [kernels.linux-lts]
+# cmdline.append = "loglevel=4"
+
+# Enroll the config hash in the loader and sign the loader. On a detected
+# installation already signed by the standard sbctl db key, an empty table
+# uses that key pair and the packaged unsigned image. Use matching key and
+# certificate paths to select another signer. The loader and limine.conf
+# must share a directory.
+# [enrollment]
+# key = "/etc/secureboot/keys/db.key"
+# certificate = "/etc/secureboot/keys/db.crt"

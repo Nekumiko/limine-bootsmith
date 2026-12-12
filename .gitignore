@@ -1,0 +1,16 @@
+# Rust build output, including builds in workspace crates.
+target/
+
+# Local boot files and kernel builds from the README example.
+/bootsmith-test/
+
+# Local plans, reference checkouts, and test artifacts.
+/.archive/
+/.artifacts/
+/.reference/
+
+# Local IDE and workspace state.
+/.agents/
+/.aws/
+/.codex/
+/.idea/

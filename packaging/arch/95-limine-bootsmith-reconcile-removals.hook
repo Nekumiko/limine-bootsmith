@@ -1,0 +1,11 @@
+[Trigger]
+Type = Path
+Operation = Remove
+Target = usr/lib/modules/*/modules.builtin
+Target = usr/lib/modules/*/pkgbase
+Target = usr/lib/modules/*/vmlinuz
+
+[Action]
+Description = Removing Limine entries for uninstalled kernels
+When = PostTransaction
+Exec = /usr/share/libalpm/scripts/limine-bootsmith-hook update-menu
