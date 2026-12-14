@@ -34,6 +34,8 @@ pub(super) const OUTPUT_DIR_ENV: &str = "LIMINE_BOOTSMITH_OUTPUT_DIR";
 pub(super) struct Settings {
     #[serde(default)]
     pub boot: PathBuf,
+    pub discover_os: Option<bool>,
+    pub discover_recovery: Option<bool>,
     #[serde(default)]
     pub config: PathBuf,
     #[serde(default)]
@@ -72,7 +74,9 @@ pub(super) struct Settings {
     #[serde(skip)]
     pub pending_installation: bool,
     #[serde(skip)]
-    owned_installation: bool,
+    pub owned_installation: bool,
+    #[serde(skip)]
+    pub replacement: Option<limine_bootsmith::config::semantic::Blake2bDigest>,
     #[serde(skip)]
     recovery: Option<RecoveryEnvironment>,
     #[serde(skip)]
@@ -91,6 +95,8 @@ enum InstallationBinding {
     Recover,
     Bootstrap,
     Install,
+    Force,
+    FirstHook,
 }
 
 #[derive(Default, Deserialize)]
@@ -262,6 +268,138 @@ impl Settings {
             .or(self.loader.as_deref())
     }
 
+    /// Resolve a disk menu without opening the writer lock or preparing build inputs.
+    pub fn read_binding(mut self, args: &Cli, infer: bool) -> Outcome<Self> {
+        if let Some(root) = &args.boot_root {
+            self.boot = std::path::absolute(root)?;
+        }
+        if let Some(config) = &args.boot_config {
+            self.config = std::path::absolute(config)?;
+        }
+        if let Some(loader) = &args.efi_loader {
+            let path = std::path::absolute(loader)?;
+            if let Some(enrollment) = &mut self.enrollment {
+                enrollment.binary = path;
+            } else {
+                self.loader = Some(path);
+            }
+        }
+        if !args.boot_target.is_empty() {
+            self.targets = args.boot_target.iter().map(ToString::to_string).collect();
+        }
+        if !self.config.as_os_str().is_empty()
+            && (!infer
+                || !self.targets.is_empty()
+                || (self.boot.as_os_str().is_empty() && self.loader_path().is_none()))
+        {
+            return Ok(self);
+        }
+        self.bind_owned_installation(InstallationBinding::Inspect)?;
+        if self.owned_installation {
+            if infer && self.config.is_file() {
+                self.check_running_menu()?;
+            }
+            return Ok(self);
+        }
+        if self.boot.as_os_str().is_empty()
+            && self.loader_path().is_none()
+            && self.config.as_os_str().is_empty()
+        {
+            match firmware::detect() {
+                Ok(found) => {
+                    self.complete_binding(|| Ok(found))?;
+                    return Ok(self);
+                }
+                Err(e)
+                    if e.kind() == io::ErrorKind::NotFound
+                        || e.kind() == io::ErrorKind::PermissionDenied => {}
+                Err(e) => return Err(e.into()),
+            }
+        }
+        let root = if self.boot.as_os_str().is_empty() {
+            PathBuf::from("/boot")
+        } else {
+            self.boot.clone()
+        };
+        let relative = self
+            .loader_path()
+            .map(|p| p.strip_prefix(&root))
+            .transpose()?
+            .unwrap_or(Path::new("EFI/limine/limine_x64.efi"));
+        if !relative
+            .components()
+            .all(|c| matches!(c, std::path::Component::Normal(_)))
+        {
+            return Err(io::Error::other("invalid loader path").into());
+        }
+        let mut loader = firmware::case_path(&root, relative)?;
+        let mut sibling = relative.with_file_name("limine.conf");
+        if self.loader_path().is_none()
+            && self.config.as_os_str().is_empty()
+            && let Some(fallback) = firmware::case_path(&root, Path::new("EFI/BOOT/BOOTX64.EFI"))?
+            && fs::read(&fallback)
+                .is_ok_and(|bytes| limine_bootsmith::deployment::enrolled_digest(&bytes).is_ok())
+        {
+            let alternate = Path::new("EFI/BOOT/limine.conf");
+            if loader.is_none() {
+                loader = Some(fallback);
+                sibling = alternate.into();
+            } else if firmware::config_on(&root, &sibling)?
+                != firmware::config_on(&root, alternate)?
+            {
+                return Err(io::Error::other("ambiguous Limine menus for the primary and fallback loaders. Supply --efi-loader FILE").into());
+            }
+        }
+        if self.config.as_os_str().is_empty() {
+            self.config = firmware::config_on(&root, &sibling)?.ok_or_else(|| {
+                io::Error::other(format!(
+                    "no Limine menu under {}. Supply --config FILE",
+                    root.display()
+                ))
+            })?;
+        }
+        if infer
+            && self.targets.is_empty()
+            && let Some(path) = loader
+        {
+            let bytes = fs::read(&path)?;
+            limine_bootsmith::deployment::enrolled_digest(&bytes)?;
+            let arch = limine_bootsmith::deployment::EfiImage::parse(&bytes)?.architecture;
+            self.targets.push(
+                BootTarget::new(Firmware::Uefi, firmware::host_architecture()?, arch).to_string(),
+            );
+            self.loader = Some(path);
+        }
+        self.boot = root;
+        Ok(self)
+    }
+
+    fn same_fallback(&self, found: &firmware::Detected) -> bool {
+        found
+            .loader
+            .as_os_str()
+            .eq_ignore_ascii_case(self.boot.join("EFI/BOOT/BOOTX64.EFI").as_os_str())
+            && fs::read(&found.config)
+                .ok()
+                .zip(fs::read(&self.config).ok())
+                .is_some_and(|(a, b)| a == b)
+            && self
+                .loader_path()
+                .and_then(|path| fs::read(path).ok())
+                .zip(fs::read(&found.loader).ok())
+                .is_some_and(|(a, b)| a == b)
+    }
+    fn check_running_menu(&self) -> Outcome<()> {
+        if let Ok(found) = firmware::detect()
+            && (found.boot != self.boot
+                || (found.config != self.config && !self.same_fallback(&found))
+                || self.primary()? != found.target)
+        {
+            return Err(io::Error::other(format!("running loader {} reads {}, managed loader {} reads {}. Select the intended menu with --config and --target",found.loader.display(),found.config.display(),self.loader_path().unwrap().display(),self.config.display())).into());
+        }
+        Ok(())
+    }
+
     pub fn for_bound_command(settings: Option<Self>, args: &Cli) -> Outcome<Self> {
         let mut settings = settings.unwrap_or_default();
         if let Some(boot) = &args.boot_root {
@@ -290,7 +428,16 @@ impl Settings {
                 | Operation::Reset { .. }
         );
         let explicit_install = matches!(args.command, Operation::Install { .. });
-        let binding = if explicit_install {
+        let binding = if matches!(args.command, Operation::Install { force: true, .. }) {
+            InstallationBinding::Force
+        } else if matches!(
+            args.command,
+            Operation::Hook {
+                phase: HookPhase::Bootstrap
+            }
+        ) {
+            InstallationBinding::FirstHook
+        } else if explicit_install {
             InstallationBinding::Install
         } else if matches!(
             args.command,
@@ -304,14 +451,12 @@ impl Settings {
             InstallationBinding::Inspect
         };
         settings.bind_owned_installation(binding)?;
-        if matches!(
-            args.command,
-            Operation::Hook {
-                phase: HookPhase::Bootstrap
-            }
-        ) && !settings.initial_installation
+        if settings.owned_installation
+            && !settings.initial_installation
+            && settings.config.is_file()
+            && matches!(args.command, Operation::Update { .. })
         {
-            return Ok(settings);
+            settings.check_running_menu()?;
         }
         if automatic
             || settings.boot.as_os_str().is_empty()
@@ -326,6 +471,7 @@ impl Settings {
             };
             settings.complete_binding(detect)?;
         }
+        settings.apply_firmware_policy();
         settings.complete_enrollment()?;
         if automatic {
             settings.complete_hook(args)
@@ -500,12 +646,17 @@ impl Settings {
         if needs_binding {
             settings.complete_binding(firmware::detect)?;
         }
+        if !recovery {
+            settings.apply_firmware_policy();
+        }
         settings.complete_enrollment()?;
         Ok(Some(settings))
     }
 
     fn bind_owned_installation(&mut self, binding: InstallationBinding) -> Outcome<()> {
-        let explicit = binding == InstallationBinding::Install;
+        let force = binding == InstallationBinding::Force;
+        let first = binding == InstallationBinding::FirstHook;
+        let explicit = force || first || binding == InstallationBinding::Install;
         let bootstrap = binding == InstallationBinding::Bootstrap;
         let recovery = binding == InstallationBinding::Recover;
         let boot = if self.boot.as_os_str().is_empty() {
@@ -531,11 +682,16 @@ impl Settings {
             self.config.clone()
         };
         let marker = config.with_file_name(limine_bootsmith::deployment::INSTALLATION_MARKER);
-        let has_marker = marker.is_file();
+        let has_marker = marker.try_exists()?;
+        let replace = force
+            || (first
+                && !has_marker
+                && loader == boot.join("EFI/limine/limine_x64.efi")
+                && config == loader.with_file_name("limine.conf"));
         let loader_missing = matches!(loader.symlink_metadata(), Err(error) if error.kind() == io::ErrorKind::NotFound);
         let has_journal = config
             .with_file_name(".limine-bootsmith.enrollment")
-            .is_file();
+            .try_exists()?;
         if !has_marker && !explicit {
             if !(bootstrap && (loader_missing || has_journal) || recovery && has_journal) {
                 return Ok(());
@@ -598,6 +754,20 @@ impl Settings {
         {
             return Err(io::Error::other("the mounted ESP disagrees with settings").into());
         }
+        if (explicit || bootstrap)
+            && self.boot.as_os_str().is_empty()
+            && let Ok(running) = firmware::running_partition()
+            && identity
+                .partition_uuid
+                .as_ref()
+                .is_some_and(|uuid| !uuid.eq_ignore_ascii_case(&running))
+        {
+            return Err(io::Error::other(format!(
+                "running ESP {running} disagrees with {}. Supply --boot-root explicitly",
+                boot.display()
+            ))
+            .into());
+        }
         let pending = has_journal
             && limine_bootsmith::deployment::installation_pending(
                 &boot, &config, &loader, &identity,
@@ -605,9 +775,9 @@ impl Settings {
         if recovery && !has_marker && !pending {
             return Ok(());
         }
-        if !has_marker && !loader_missing && !pending {
+        if !replace && !has_marker && !loader_missing && !pending {
             if explicit {
-                return Err(io::Error::other("the EFI loader destination is in use; choose another path or update the existing installation").into());
+                return Err(io::Error::other("the EFI loader destination is in use. Preview replacement with limine-bootsmith install --force --dry-run").into());
             }
             return Ok(());
         }
@@ -645,19 +815,52 @@ impl Settings {
             )
             .into());
         }
-        if firmware::secure_boot() == Some(true) && loader_missing && !has_marker {
-            self.enrollment
-                .get_or_insert_with(EnrollmentSettings::default);
+        if replace && !loader_missing && !pending {
+            let bytes = fs::read(&loader)?;
+            if limine_bootsmith::deployment::EfiImage::parse(&bytes)?.architecture
+                != target.loader()
+            {
+                return Err(io::Error::other(
+                    "replacement requires a matching Limine loader architecture",
+                )
+                .into());
+            }
+            let digest = limine_bootsmith::deployment::enrolled_digest(&bytes)?;
+            if digest != limine_bootsmith::config::semantic::Blake2bDigest::from_bytes([0; 64])
+                || limine_bootsmith::deployment::EfiImage::parse(&bytes)?.signed
+            {
+                self.enrollment
+                    .get_or_insert_with(EnrollmentSettings::default);
+            }
+            self.replacement = Some(limine_bootsmith::deployment::hash_bytes(&bytes));
         }
+        if !has_marker
+            && !pending
+            && self.targets.is_empty()
+            && target.loader() != limine_bootsmith::config::semantic::Architecture::X86_64
+        {
+            return Err(io::Error::other("automatic installation requires x86-64 UEFI").into());
+        }
+
         self.pending_installation = pending;
-        self.initial_installation = (loader_missing || pending) && (bootstrap || explicit);
+        self.initial_installation =
+            (replace || loader_missing || pending) && (bootstrap || explicit);
         self.boot = boot;
         self.config = config;
         self.loader = Some(loader);
         self.targets = vec![target.to_string()];
         self.partition = volume.partn;
         self.esp = Some(identity);
-        self.efi_fallback.get_or_insert(false);
+        let fallback = self.boot.join("EFI/BOOT");
+        let managed = self
+            .config
+            .with_file_name(".limine-bootsmith.fallback.toml")
+            .try_exists()?;
+        self.efi_fallback.get_or_insert(
+            managed
+                || (!fallback.join("BOOTX64.EFI").try_exists()?
+                    && !fallback.join("limine.conf").try_exists()?),
+        );
         Ok(())
     }
 
@@ -673,6 +876,53 @@ impl Settings {
         Ok(Path::new("/usr/share/limine").join(filename))
     }
 
+    pub fn verify_installed_pair(&self) -> Outcome<()> {
+        use limine_bootsmith::config::semantic::Blake2bDigest;
+        use limine_bootsmith::deployment::{EfiImage, enrolled_digest, hash_bytes, inspect_config};
+        let config = inspect_config(&self.config)?;
+        super::validate_update_menu(&config, &self.scope()?)?;
+        let binary = self
+            .loader_path()
+            .ok_or_else(|| io::Error::other("missing installed loader path"))?;
+        if !binary.symlink_metadata()?.is_file() {
+            return Err(io::Error::other("installed EFI loader must be a regular file").into());
+        }
+        let bytes = fs::read(binary)?;
+        let image = EfiImage::parse(&bytes)?;
+        if image.architecture != self.primary()?.loader()
+            || image.is_uki()
+            || image.is_windows_boot_manager()
+        {
+            return Err(
+                io::Error::other("installed EFI image does not match the Limine target").into(),
+            );
+        }
+        let expected = if self.enrollment.is_some() {
+            hash_bytes(config.to_string().as_bytes())
+        } else {
+            Blake2bDigest::from_bytes([0; 64])
+        };
+        if enrolled_digest(&bytes)? != expected {
+            return Err(io::Error::other("installed Limine enrollment does not match the active menu. Run limine-bootsmith refresh").into());
+        }
+        let policy = self.uki_policy();
+        if self.enrollment.is_some() || policy.secure_boot == Some(true) {
+            let signer = self
+                .enrollment
+                .as_ref()
+                .ok_or_else(|| io::Error::other("Secure Boot requires an enrolled loader"))?
+                .signer();
+            signer.verify(binary)?;
+        } else if let Some(signing) = &self.efi_loader_signing {
+            limine_bootsmith::deployment::EfiSigner {
+                key: signing.key.clone(),
+                certificate: signing.certificate.clone(),
+            }
+            .verify(binary)?;
+        }
+        Ok(())
+    }
+
     pub fn register_installation(&self) -> Outcome<()> {
         let boot = &self.boot;
         let binary = self.loader_path().expect("installation loader bound");
@@ -686,7 +936,9 @@ impl Settings {
             )
             .into());
         }
+        self.verify_installed_pair()?;
         firmware::register_limine(boot, binary, identity)?;
+        firmware::check_next_route(boot, binary, identity)?;
         Ok(())
     }
 
@@ -733,6 +985,7 @@ impl Settings {
         self.targets = vec![target.to_string()];
         self.esp = None;
         self.recovery = Some(RecoveryEnvironment { secure_boot });
+        self.apply_firmware_policy();
         self.complete_enrollment()?;
         self.hook
             .get_or_insert_with(HookSettings::default)
@@ -895,6 +1148,13 @@ impl Settings {
         }
         self.esp.get_or_insert(detected.identity);
         Ok(())
+    }
+
+    fn apply_firmware_policy(&mut self) {
+        if self.uki_policy().secure_boot == Some(true) && self.loader_path().is_some() {
+            self.enrollment
+                .get_or_insert_with(EnrollmentSettings::default);
+        }
     }
 
     pub fn complete_enrollment(&mut self) -> Outcome<()> {
@@ -1155,7 +1415,7 @@ impl Settings {
             }
         }
         if self.esp.is_some() {
-            for (guid, path, identity) in firmware::mounted_esps() {
+            for (guid, path, identity) in firmware::mounted_esps().unwrap_or_default() {
                 resolver.bind_mounted_esp(guid.parse()?, path, identity);
             }
         }
@@ -1193,8 +1453,21 @@ impl Settings {
             override_signer.or_else(|| self.enrollment.as_ref().map(EnrollmentSettings::signer));
         // Firmware state is applicable only to a boot volume identified by
         // the running boot. An explicitly configured offline ESP stays unknown.
-        let secure_boot = if self.initial_installation || self.owned_installation {
-            firmware::secure_boot()
+        let secure_boot = if (self.initial_installation || self.owned_installation)
+            && self.boot == Path::new("/boot")
+        {
+            match firmware::running_partition() {
+                Ok(uuid)
+                    if self
+                        .esp
+                        .as_ref()
+                        .and_then(|esp| esp.partition_uuid.as_ref())
+                        .is_some_and(|id| !id.eq_ignore_ascii_case(&uuid)) =>
+                {
+                    None
+                }
+                _ => firmware::secure_boot(),
+            }
         } else if let Some(recovery) = &self.recovery {
             recovery.secure_boot
         } else {
@@ -1287,6 +1560,16 @@ impl Settings {
             .menu_update
             .group_order
             .clone_from(&self.menu.group_order);
+        if self.recovery.is_some()
+            && options.command_line.is_none()
+            && matches!(options.output, KernelOutput::Linux)
+        {
+            let path = snapshot_line_path(machine);
+            if path.try_exists()? {
+                verify_snapshot_file(&path)?;
+                options.command_line = Some(fs::read_to_string(path)?.parse()?);
+            }
+        }
         if self.recovery.is_none()
             && options.command_line.is_none()
             && !matches!(&options.output, KernelOutput::Uki(uki) if !matches!(uki.command_line, EmbeddedCommandLine::Disabled))
@@ -1300,7 +1583,9 @@ impl Settings {
             if let Some(stored) = stored {
                 options.command_line = Some(std::str::from_utf8(&stored)?.parse()?);
             } else {
-                let document = if let Some(lock) = lock {
+                let document = if self.initial_installation {
+                    Err(limine_bootsmith::deployment::PublishError::StaleConfig)
+                } else if let Some(lock) = lock {
                     lock.read()
                 } else {
                     limine_bootsmith::deployment::inspect_config(&self.config)
@@ -1325,7 +1610,9 @@ impl Settings {
                 }
                 let baseline = if lines.len() == 1 {
                     lines.first().cloned()
-                } else if self.detected_boot || self.local_output {
+                } else if self.initial_installation || self.detected_boot {
+                    live_command_line().ok()
+                } else if self.local_output {
                     Some(
                         fs::read_to_string("/proc/cmdline")?
                             .trim_end_matches(['\r', '\n'])
@@ -1336,9 +1623,6 @@ impl Settings {
                 };
                 if let Some(line) = baseline {
                     options.command_line = Some(line.parse()?);
-                    if let Some(lock) = lock {
-                        lock.write_state(&key, Some(line.as_bytes()))?;
-                    }
                 }
             }
         }
@@ -1346,7 +1630,33 @@ impl Settings {
         Ok(options)
     }
 
+    pub fn save_snapshot_line(&self, machine: MachineId, line: &str) -> io::Result<()> {
+        use std::io::Write;
+        if self.boot != Path::new("/boot")
+            || !(self.initial_installation || self.owned_installation)
+            || fs::read_to_string("/etc/machine-id")?.trim() != machine.to_string()
+        {
+            return Ok(());
+        }
+        let path = snapshot_line_path(machine);
+        let dir = path.parent().unwrap();
+        fs::create_dir_all(dir)?;
+        if fs::read(&path).is_ok_and(|bytes| bytes == line.as_bytes()) {
+            return Ok(());
+        }
+        let mut file = tempfile::NamedTempFile::new_in(dir)?;
+        file.write_all(line.as_bytes())?;
+        file.as_file().sync_all()?;
+        file.persist(&path)?;
+        fs::File::open(dir)?.sync_all()
+    }
+
     pub fn select_generator(&self, options: &mut HookOptions, required: bool) -> Outcome<()> {
+        if required && self.initial_installation {
+            for name in self.hook.as_ref().unwrap().all_generator_names() {
+                require_program(name)?;
+            }
+        }
         if required && options.menu_update.generator_order.is_empty() {
             options
                 .menu_update
@@ -1463,6 +1773,22 @@ impl EnrollmentSettings {
         }
     }
 
+    pub fn check_inputs(&self) -> Outcome<()> {
+        let signer = self.signer();
+        for path in [&signer.key, &signer.certificate] {
+            fs::File::open(path).map_err(|e| {
+                io::Error::new(
+                    e.kind(),
+                    format!("cannot open signing credential {}: {e}", path.display()),
+                )
+            })?;
+        }
+        for program in ["limine", "sbsign", "sbverify"] {
+            require_program(program)?;
+        }
+        Ok(())
+    }
+
     pub fn check_inferred_signer(&self) -> Outcome<()> {
         if self.certificate.is_none() {
             self.signer().verify(&self.binary).map_err(|error| {
@@ -1574,6 +1900,10 @@ impl Default for HookSettings {
     }
 }
 
+fn snapshot_line_path(machine: MachineId) -> PathBuf {
+    Path::new("/etc/limine-bootsmith").join(format!("cmdline-{machine}"))
+}
+
 fn verify_snapshot_file(path: &Path) -> io::Result<()> {
     use rustix::fs::{AtFlags, CWD, StatxFlags, statx};
     let mount = |path: &Path| -> io::Result<Option<u64>> {
@@ -1595,20 +1925,117 @@ fn require_installed_adapter(name: &str) -> Outcome<()> {
         Ok(())
     } else {
         Err(io::Error::other(format!(
-            "unknown generator {name:?}. Choose mkinitcpio, booster, or dracut"
+            "unknown generator {name:?}. Choose mkinitcpio, booster, or dracut."
         ))
         .into())
     }
 }
 
+fn live_command_line() -> io::Result<String> {
+    use std::os::unix::fs::MetadataExt;
+    let missing = || {
+        io::Error::other(
+            "cannot establish a normal installed root. Supply /etc/kernel/cmdline or hook.cmdline",
+        )
+    };
+    let root = fs::metadata("/")?;
+    let init = fs::metadata("/proc/1/root")?;
+    if (root.dev(), root.ino()) != (init.dev(), init.ino())
+        || Path::new("/run/archiso").exists()
+        || Path::new("/run/systemd/container").exists()
+    {
+        return Err(missing());
+    }
+    let line = fs::read_to_string("/proc/cmdline")?;
+    let args: Vec<_> = limine_bootsmith::arch::kernel_arguments(&line).collect();
+    let roots: Vec<_> = args
+        .iter()
+        .filter_map(|s| s.strip_prefix("root="))
+        .collect();
+    let [device] = roots.as_slice() else {
+        return Err(missing());
+    };
+    let path = if let Some(id) = device.strip_prefix("UUID=") {
+        format!("/dev/disk/by-uuid/{id}")
+    } else if let Some(id) = device.strip_prefix("PARTUUID=") {
+        format!("/dev/disk/by-partuuid/{id}")
+    } else {
+        device.to_string()
+    };
+    let mount = std::process::Command::new("findmnt")
+        .args(["-nro", "SOURCE", "/"])
+        .output()?;
+    let source = String::from_utf8_lossy(&mount.stdout);
+    if source.to_ascii_lowercase().contains("snapshot")
+        || !mount.status.success()
+        || !path.starts_with("/dev/")
+        || fs::canonicalize(path).map_err(|_| missing())?
+            != fs::canonicalize(source.trim().split('[').next().unwrap_or_default())
+                .map_err(|_| missing())?
+    {
+        return Err(missing());
+    }
+    normal_command_line(&line).ok_or_else(missing)
+}
+fn normal_command_line(line: &str) -> Option<String> {
+    let lower = line.to_ascii_lowercase();
+    if [
+        "snapshot",
+        "recovery",
+        "archiso",
+        "boot=live",
+        "rd.live",
+        "rd.break",
+        "systemd.unit=",
+        "init=",
+        "rescue",
+        "emergency",
+    ]
+    .iter()
+    .any(|key| lower.contains(key))
+    {
+        return None;
+    }
+    Some(
+        limine_bootsmith::arch::kernel_arguments(line)
+            .take_while(|s| *s != "--")
+            .filter(|s| {
+                !s.starts_with("BOOT_IMAGE=")
+                    && !s.starts_with("BOOTIF=")
+                    && (!s.starts_with("initrd=") || s.ends_with("-ucode.img"))
+                    && *s != "--"
+            })
+            .collect::<Vec<_>>()
+            .join(" "),
+    )
+}
+
+fn require_program(program: &str) -> io::Result<()> {
+    if std::env::split_paths(&std::env::var_os("PATH").unwrap_or_default()).any(|dir| {
+        dir.join(program).metadata().is_ok_and(|m| {
+            m.is_file() && std::os::unix::fs::PermissionsExt::mode(&m.permissions()) & 0o111 != 0
+        })
+    }) {
+        Ok(())
+    } else {
+        Err(io::Error::other(format!(
+            "required program {program} is missing or not executable"
+        )))
+    }
+}
 fn detect_generator() -> Outcome<&'static str> {
-    let search = std::env::var_os("PATH").unwrap_or_default();
     let candidates: Vec<_> = ["mkinitcpio", "booster", "dracut"]
         .into_iter()
-        .filter(|program| std::env::split_paths(&search).any(|dir| dir.join(program).is_file()))
+        .filter(|program| require_program(program).is_ok())
         .collect();
     match candidates.as_slice() {
         [generator] => Ok(generator),
+        _ if candidates.contains(&"mkinitcpio")
+            && fs::read_to_string("/etc/pacman.d/hooks/90-mkinitcpio-install.hook")
+                .is_ok_and(|s| s.contains("limine-bootsmith-hook rebuild")) =>
+        {
+            Ok("mkinitcpio")
+        }
         [] => Err(io::Error::other("no initramfs generator is installed").into()),
         _ => Err(io::Error::other(format!(
             "found multiple initramfs generators ({}); configure hook.generator",
@@ -2072,6 +2499,81 @@ mod tests {
         assert_eq!(
             runner.certificate,
             Path::new("/var/lib/sbctl/keys/db/db.pem")
+        );
+    }
+}
+
+#[cfg(test)]
+mod baseline_tests {
+    use super::*;
+    #[test]
+    fn inferred_arguments_keep_root_and_drop_transient_inputs() {
+        let args =
+            "root=UUID=root rd.luks.name=uuid=crypt resume=/dev/mapper/swap rootflags=subvol=@ rw";
+        assert_eq!(normal_command_line(&format!("BOOT_IMAGE=/vmlinuz {args} initrd=/amd-ucode.img initrd=/initramfs-linux.img -- debug")).unwrap(),format!("{args} initrd=/amd-ucode.img"));
+        for suspect in [
+            "archisobasedir=arch",
+            "systemd.unit=rescue.target",
+            "rootflags=subvol=@/.snapshots/5/snapshot",
+            "rd.live.image",
+            "recovery",
+        ] {
+            assert!(normal_command_line(&format!("{args} {suspect}")).is_none());
+        }
+    }
+}
+
+#[cfg(test)]
+mod installed_pair_tests {
+    use super::*;
+    #[test]
+    fn registration_requires_a_matching_limine_image_and_digest() {
+        let dir = tempfile::tempdir().unwrap();
+        let loader = dir.path().join("limine_x64.efi");
+        let mut settings = Settings {
+            boot: dir.path().into(),
+            config: dir.path().join("limine.conf"),
+            loader: Some(loader.clone()),
+            targets: vec!["UEFI/x86-64/x86-64".into()],
+            ..Settings::default()
+        };
+        let menu = "/Linux\nprotocol: linux\npath: boot():/kernel\n";
+        fs::write(&settings.config, menu).unwrap();
+        fs::write(&loader, b"corrupt").unwrap();
+        assert!(settings.verify_installed_pair().is_err());
+        let mut image = vec![0; 320];
+        image[..2].copy_from_slice(b"MZ");
+        image[60..64].copy_from_slice(&64u32.to_le_bytes());
+        image[64..68].copy_from_slice(b"PE\0\0");
+        image[68..70].copy_from_slice(&0x8664u16.to_le_bytes());
+        image[84..86].copy_from_slice(&240u16.to_le_bytes());
+        image[88..90].copy_from_slice(&0x20bu16.to_le_bytes());
+        image[156..158].copy_from_slice(&10u16.to_le_bytes());
+        fs::write(&loader, &image).unwrap();
+        assert!(settings.verify_installed_pair().is_err());
+        image.extend(format!("++CONFIG_B2SUM_SIGNATURE++{}", "0".repeat(128)).bytes());
+        fs::write(&loader, &image).unwrap();
+        settings.verify_installed_pair().unwrap();
+        image[68..70].copy_from_slice(&0xaa64u16.to_le_bytes());
+        fs::write(&loader, &image).unwrap();
+        assert!(settings.verify_installed_pair().is_err());
+        image[68..70].copy_from_slice(&0x8664u16.to_le_bytes());
+        image.truncate(image.len() - 128);
+        image.extend(
+            limine_bootsmith::deployment::hash_bytes(menu.as_bytes())
+                .to_string()
+                .bytes(),
+        );
+        fs::write(&loader, &image).unwrap();
+        assert!(settings.verify_installed_pair().is_err());
+        settings.enrollment = Some(EnrollmentSettings::default());
+        fs::write(&settings.config, format!("timeout: 3\n{menu}")).unwrap();
+        assert!(
+            settings
+                .verify_installed_pair()
+                .unwrap_err()
+                .to_string()
+                .contains("enrollment does not match")
         );
     }
 }

@@ -1,5 +1,9 @@
-[hook]
-generator = "mkinitcpio"
+# Leave this file empty for automatic installation.
+# discover_os = false
+# discover_recovery = false
+
+# [hook]
+# generator = "mkinitcpio"
 
 # Set generator to "booster" or "dracut" to use one of those builders. You
 # can omit it when exactly one supported generator is on PATH. To build with

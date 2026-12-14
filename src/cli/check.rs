@@ -51,6 +51,21 @@ fn execute(args: &Cli, check: &Check, output_dir: Option<&Path>) -> Outcome<Exit
                 .for_local_output(args, output_dir)?,
         );
     }
+    if output_dir.is_none() && !stdin {
+        let infer = !check.syntax_only && check.target.is_empty();
+        if path.is_none() {
+            settings = Some(settings.unwrap_or_default().read_binding(args, infer)?);
+        } else if settings
+            .as_ref()
+            .is_none_or(|s| s.config.as_os_str().is_empty())
+        {
+            let mut candidate = settings.take().unwrap_or_default();
+            if candidate.boot.as_os_str().is_empty() {
+                candidate.boot = "/boot".into();
+            }
+            settings = candidate.read_binding(args, infer).ok();
+        }
+    }
     let active = active_config(settings.as_ref());
     let source = path.unwrap_or(active);
     let is_active = !stdin && (path.is_none() || aliases_active(source, active));
@@ -165,14 +180,14 @@ fn selected_targets(
     };
     if declared.is_empty() {
         return Err(UsageError(
-            "no boot targets selected. Supply --target FIRMWARE/CPU/LOADER or use --syntax-only"
+            "no boot targets selected. Supply '--target FIRMWARE/CPU/LOADER' or use '--syntax-only'."
                 .into(),
         )
         .into());
     }
     let targets = declared.iter().map(|value| {
         value.parse::<BootTarget>().ok().filter(|target| target.is_supported())
-            .ok_or_else(|| UsageError(format!("invalid Limine boot target {value:?}. Expected a supported FIRMWARE/CPU/LOADER tuple")))
+            .ok_or_else(|| UsageError(format!("invalid Limine boot target {value:?}. Expected a supported FIRMWARE/CPU/LOADER tuple.")))
     }).collect::<Result<BTreeSet<_>, _>>()?;
     Ok(targets.into_iter().collect())
 }

@@ -1574,9 +1574,16 @@ fn shipped_hooks_preserve_stock_operation_target_matrix() {
     assert!(post.contains("limine-bootsmith-hook update-menu"));
     let refresh = include_str!("../packaging/arch/96-limine-bootsmith-refresh.hook");
     let refresh_targets = matrix(refresh);
-    for package in ["limine-bootsmith", "limine-bootsmith-hooks"] {
-        assert!(refresh_targets.contains(&("Package".into(), "Install".into(), package.into())));
-    }
+    assert!(!refresh_targets.contains(&(
+        "Package".into(),
+        "Install".into(),
+        "limine-bootsmith".into()
+    )));
+    assert!(refresh_targets.contains(&(
+        "Package".into(),
+        "Install".into(),
+        "limine-bootsmith-hooks".into()
+    )));
     assert!(refresh.contains("limine-bootsmith-hook refresh-packages"));
     assert!(refresh.lines().any(|line| line == "NeedsTargets"));
 }
@@ -3203,5 +3210,69 @@ fn fresh_menu_replaces_an_unreadable_config_only_after_all_kernels_build() {
         lock.backup_configs(&PublicationMode::Plain)
             .unwrap()
             .is_empty()
+    );
+}
+
+#[test]
+fn first_hooks_transaction_defers_early_work_and_retries_after_failure() {
+    use std::process::Command;
+    let dir = tempfile::tempdir().unwrap();
+    let script = include_str!("../packaging/arch/limine-bootsmith-hook")
+        .replace("/var/lib/limine-bootsmith/first-install", "pending")
+        .replace("/usr/bin/limine-bootsmith", "bash mock");
+    fs::write(
+        dir.path().join("mock"),
+        "echo \"$@\" >> calls\nexit \"$status\"",
+    )
+    .unwrap();
+    fs::write(dir.path().join("pending"), "defer\n").unwrap();
+    let run = |phase: &str, status: &str, targets: &str| {
+        Command::new("bash")
+            .current_dir(dir.path())
+            .env("status", status)
+            .args([
+                "-c",
+                &format!("{{ {script}\n}} <<< $'{targets}'"),
+                "wrapper",
+                phase,
+            ])
+            .output()
+            .unwrap()
+    };
+    for early in ["rebuild", "update-menu"] {
+        assert!(
+            run(early, "0", "usr/lib/modules/6.1/vmlinuz")
+                .status
+                .success()
+        );
+    }
+    assert!(!dir.path().join("calls").exists());
+    let failed = run(
+        "refresh-packages",
+        "1",
+        "limine\nlimine-bootsmith-hooks\ncachyos-recovery",
+    );
+    assert!(!failed.status.success());
+    assert!(String::from_utf8_lossy(&failed.stderr).contains("Retry"));
+    assert!(dir.path().join("pending").exists());
+    assert!(
+        !run("rebuild", "1", "usr/lib/modules/6.2/vmlinuz")
+            .status
+            .success()
+    );
+    assert!(
+        run("capture-removals", "0", "usr/lib/modules/6.1/vmlinuz")
+            .status
+            .success()
+    );
+    assert!(
+        run("update-menu", "0", "usr/lib/modules/6.1/vmlinuz")
+            .status
+            .success()
+    );
+    assert!(!dir.path().join("pending").exists());
+    assert_eq!(
+        fs::read_to_string(dir.path().join("calls")).unwrap(),
+        "hook bootstrap\nhook bootstrap\nhook capture-removals\nhook bootstrap\n"
     );
 }

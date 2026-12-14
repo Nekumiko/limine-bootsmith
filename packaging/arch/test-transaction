@@ -1,0 +1,61 @@
+#!/usr/bin/bash
+# Run with the path to the built hooks package. The CLI records calls inside
+# pacman's disposable root. No boot files or firmware variables are required.
+set -euo pipefail
+export LC_ALL=C
+package=$(realpath "$1")
+root=$(mktemp -d)
+trap 'rm -rf -- "$root"' EXIT
+mkdir -p "$root"/{usr/bin,var/lib/pacman,var/log,dev,etc/pacman.d/hooks,usr/share/libalpm/hooks}
+ln -s usr/bin "$root/bin"
+ln -s bash "$root/usr/bin/sh"
+touch "$root/dev/null"
+for name in bash install touch rm cat; do
+    binary=/usr/bin/$name
+    cp "$binary" "$root/usr/bin"
+    while read -r lib; do
+        cp -L --parents "$lib" "$root"
+    done < <(ldd "$binary" | awk '{for(i=1;i<=NF;i++) if ($i ~ /^\//) print $i}')
+done
+cat > "$root/usr/bin/limine-bootsmith" <<'MOCK'
+#!/usr/bin/bash
+echo "$@" >> /calls
+MOCK
+chmod +x "$root/usr/bin/limine-bootsmith"
+cat > "$root/pacman.conf" <<'CONF'
+[options]
+Architecture = auto
+SigLevel = Never
+CONF
+transaction() {
+    unshare --user --map-root-user pacman --config "$root/pacman.conf" --root "$root" --noconfirm -Udd "$@"
+}
+fixtures=$(mktemp -d)
+trap 'rm -rf -- "$root" "$fixtures"' EXIT
+for name in linux-cachyos linux-cachyos-lts limine cachyos-recovery; do
+    tree="$fixtures/$name"
+    mkdir "$tree"
+    printf 'pkgname = %s\npkgver = 1-1\narch = any\nsize = 1\n' "$name" > "$tree/.PKGINFO"
+    if [[ $name == linux-* ]]; then
+        mkdir -p "$tree/usr/lib/modules/$name"
+        touch "$tree/usr/lib/modules/$name/vmlinuz"
+    elif [[ $name == cachyos-recovery ]]; then
+        mkdir -p "$tree/usr/share/libalpm/hooks"
+        cat > "$tree/usr/share/libalpm/hooks/95-recovery-install.hook" <<'HOOK'
+[Trigger]
+Type = Package
+Operation = Install
+Target = cachyos-recovery
+[Action]
+When = PostTransaction
+Exec = /usr/bin/limine-bootsmith recovery
+HOOK
+    fi
+    (cd "$tree" && bsdtar -cf "$fixtures/$name.pkg.tar" .PKGINFO $(find usr -type f 2>/dev/null))
+done
+transaction "$package" "$fixtures"/*.pkg.tar
+cat "$root/calls"
+[[ $(cat "$root/calls") == $'recovery\nhook bootstrap' ]]
+[[ ! -e "$root/var/lib/limine-bootsmith/first-install" ]]
+transaction "$package"
+[[ $(cat "$root/calls") == $'recovery\nhook bootstrap' ]]

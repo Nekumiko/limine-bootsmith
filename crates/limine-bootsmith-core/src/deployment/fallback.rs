@@ -16,6 +16,7 @@ use crate::config::semantic::Blake2bDigest;
 
 pub(super) const OWNERSHIP: &str = ".limine-bootsmith.fallback.toml";
 pub(super) const PREVIOUS_CONFIG: &str = ".limine-bootsmith.fallback.rollback.conf";
+pub(super) const REPLACEMENTS: &str = ".limine-bootsmith-replacements";
 const WORK_DIRECTORY: &str = ".limine-bootsmith-switches";
 pub(super) const PREVIOUS_BINARY: &str = ".limine-bootsmith.rollback.efi";
 const ZERO: Blake2bDigest = Blake2bDigest::from_bytes([0; 64]);
@@ -415,6 +416,33 @@ pub(super) fn equivalent_limine(a: &[u8], b: &[u8]) -> bool {
     a.same_limine_content(&b)
 }
 
+pub(super) fn initial_fallback<'a>(
+    policy: Option<&'a EfiFallback>,
+    lock: &LockedConfig,
+    config: &[u8],
+    image: &[u8],
+) -> Result<FallbackPlan<'a>, PublishError> {
+    let Some(policy) = policy.filter(|p| p.enabled) else {
+        return Ok(FallbackPlan::default());
+    };
+    let destination = policy.destination(&lock.boot, &lock.config, &lock.volume, image, false)?;
+    if let Destination::Separate(ref paths) = destination
+        && !lock.volume.exists(&paths.loader)?
+        && !lock.volume.exists(&paths.config)?
+        && !lock.volume.exists(&lock.directory.join(OWNERSHIP))?
+    {
+        return policy.plan_files(
+            &lock.volume,
+            &lock.config,
+            config,
+            destination,
+            image.to_vec(),
+        );
+    }
+    Ok(FallbackPlan::default())
+}
+
+#[allow(clippy::too_many_arguments)]
 pub(super) fn publish_initial(
     lock: &LockedConfig,
     observed: Option<&[u8]>,
@@ -422,9 +450,10 @@ pub(super) fn publish_initial(
     primary: &Path,
     image: &[u8],
     record: &super::InstalledLoader,
+    replacement: Option<Blake2bDigest>,
+    mut plan: FallbackPlan<'_>,
     observer: &mut impl PublishObserver,
 ) -> Result<PublishReport, PublishError> {
-    let mut plan = FallbackPlan::default();
     if record.enrolled {
         plan.files.push((
             Role::Enrolled,
@@ -446,7 +475,10 @@ pub(super) fn publish_initial(
         image,
         SwitchMode {
             enrolled: record.enrolled,
-            repair: Some(Repair::new(observed, None)),
+            repair: Some(Repair {
+                replacement,
+                ..Repair::new(observed, None)
+            }),
             initial: true,
         },
         observer,
@@ -752,6 +784,12 @@ pub(super) struct Repair {
         with = "crate::serde_digest::optional",
         skip_serializing_if = "Option::is_none"
     )]
+    replacement: Option<Blake2bDigest>,
+    #[serde(
+        default,
+        with = "crate::serde_digest::optional",
+        skip_serializing_if = "Option::is_none"
+    )]
     observed: Option<Blake2bDigest>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     previous: Option<super::enrollment::Pair>,
@@ -760,6 +798,7 @@ pub(super) struct Repair {
 impl Repair {
     pub(super) fn new(observed: Option<&[u8]>, previous: Option<super::enrollment::Pair>) -> Self {
         Self {
+            replacement: None,
             observed: observed.map(hash_bytes),
             previous,
         }
@@ -898,8 +937,11 @@ impl SwitchJournal {
                         )
                 }
                 Role::PrimaryLoader => {
-                    (self.initial == file.old.is_none())
-                        && binary.is_none_or(|binary| binary == path)
+                    (if self.initial {
+                        file.old == self.repair.as_ref().and_then(|r| r.replacement)
+                    } else {
+                        file.old.is_some()
+                    }) && binary.is_none_or(|binary| binary == path)
                         && check_active_path(&lock.boot, &path).is_ok()
                 }
                 Role::FallbackConfig => path == fallback.with_file_name("limine.conf"),
@@ -953,6 +995,28 @@ impl SwitchJournal {
                 .file_name()
                 .and_then(|name| name.to_str())
                 .ok_or(PublishError::RecoveryIdentity)?;
+            if roles.contains(&Role::FallbackLoader) {
+                required.extend([Role::FallbackLoader, Role::FallbackConfig, Role::Ownership]);
+                if self.files.iter().any(|file| match file.role {
+                    Role::FallbackLoader => file.new != loader.new || file.old.is_some(),
+                    Role::FallbackConfig => file.new != main.new || file.old.is_some(),
+                    Role::Ownership => file.old.is_some(),
+                    _ => false,
+                }) {
+                    return Err(PublishError::RecoveryIdentity);
+                }
+                let owner: Ownership =
+                    toml::from_str(&lock.volume.text(&work.join(Role::Ownership.next_file()))?)
+                        .map_err(io::Error::other)?;
+                if owner.version != 1
+                    || owner.loader_hash != loader.new
+                    || owner.config_hash != main.new
+                    || lock.boot.join(owner.loader) != fallback
+                    || lock.boot.join(owner.config) != fallback.with_file_name("limine.conf")
+                {
+                    return Err(PublishError::RecoveryIdentity);
+                }
+            }
             if roles != required
                 || !self
                     .repair
@@ -983,7 +1047,8 @@ impl SwitchJournal {
                     || old.target != record.target
                     || old.enrolled
                     || !record.enrolled
-                    || !had_enrollment_marker
+                    || (!had_enrollment_marker
+                        && self.repair.as_ref().is_none_or(|r| r.replacement.is_none()))
                 {
                     return Err(PublishError::RecoveryIdentity);
                 }
@@ -1057,13 +1122,18 @@ impl SwitchJournal {
         let work = lock.boot.join(&self.working);
         let mut report = PublishReport::default();
         let restore = matches!(action, RecoveryAction::RestorePrevious);
-        if restore && self.initial {
+        let replacing = self.initial
+            && self
+                .repair
+                .as_ref()
+                .is_some_and(|r| r.replacement.is_some());
+        if restore && self.initial && !replacing {
             return Err(PublishError::Configuration(
                 "an initial installation has no previous pair; finish the pending publication"
                     .into(),
             ));
         }
-        if restore && self.repair.is_some() {
+        if restore && self.repair.is_some() && !replacing {
             return Err(PublishError::Configuration(
                 "finish the pending repair before selecting a previous backup".into(),
             ));
@@ -1073,13 +1143,53 @@ impl SwitchJournal {
         } else {
             Role::PrimaryConfig.next_file()
         };
-        let bundle = super::recovery_bundle::restoring(
-            lock,
-            &lock.volume.read(&work.join(config))?,
-            restore,
-        )?;
-        report.warnings = bundle.warnings;
-        report.notes = bundle.notes;
+        if !(restore && replacing) {
+            let bundle = super::recovery_bundle::restoring(
+                lock,
+                &lock.volume.read(&work.join(config))?,
+                restore,
+            )?;
+            report.warnings = bundle.warnings;
+            report.notes = bundle.notes;
+        }
+        if replacing && !restore {
+            let backup = lock
+                .directory
+                .join(REPLACEMENTS)
+                .join(work.file_name().unwrap());
+            create_directories(&lock.volume, &backup, observer)?;
+            for item in &files {
+                if let Some(hash) = item.file.old {
+                    let name = item.file.role.old();
+                    let dest = backup.join(&name);
+                    let bytes = lock.volume.read(&work.join(name))?;
+                    write_atomic(
+                        &lock.volume,
+                        &dest,
+                        &bytes,
+                        None,
+                        rollback_steps(),
+                        observer,
+                    )?;
+                    if digest(&lock.volume, &dest)? != Some(hash) {
+                        return Err(PublishError::InvalidEnrollment);
+                    }
+                    match item.file.role {
+                        Role::PrimaryConfig => report.rollback_config = Some(dest),
+                        Role::PrimaryLoader => report.rollback_image = Some(dest),
+                        _ => {}
+                    }
+                }
+            }
+            write_atomic(
+                &lock.volume,
+                &backup.join("transaction.toml"),
+                toml::to_string(self).map_err(io::Error::other)?.as_bytes(),
+                None,
+                rollback_steps(),
+                observer,
+            )?;
+        }
         for observed in &files {
             let Observed {
                 file,
@@ -1419,6 +1529,153 @@ mod tests {
     }
 
     #[test]
+    fn replacement_recovers_at_every_observed_publication_boundary() {
+        for restore in [true, false] {
+            for stop in 1..=256 {
+                let (_boot, lock, policy) = fixture();
+                let original = image(ZERO);
+                let mut next = original.clone();
+                next.push(1);
+                let record = super::super::InstalledLoader {
+                    loader: "limine_x64.efi".into(),
+                    target: "UEFI/x86-64/x86-64".into(),
+                    enrolled: false,
+                };
+                let mut index = 0;
+                let mut fail = |_: PublishStep, _: &Path| {
+                    index += 1;
+                    if index == stop {
+                        Err(io::Error::other("interrupt"))
+                    } else {
+                        Ok(())
+                    }
+                };
+                let result = publish_initial(
+                    &lock,
+                    Some(b"# old\n"),
+                    b"# new",
+                    &policy.primary,
+                    &next,
+                    &record,
+                    Some(hash_bytes(&original)),
+                    initial_fallback(Some(&policy), &lock, b"# new", &next).unwrap(),
+                    &mut fail,
+                );
+                if result.is_ok() {
+                    assert!(index < stop);
+                    break;
+                }
+                assert_eq!(index, stop);
+                let pending = lock.journal_path().exists();
+                if pending {
+                    lock.recover_enrollment_for(
+                        &policy.primary,
+                        if restore {
+                            RecoveryAction::RestorePrevious
+                        } else {
+                            RecoveryAction::Finish
+                        },
+                        &mut NoObserver,
+                    )
+                    .unwrap()
+                    .unwrap();
+                }
+                let committed = lock.installed_loader().unwrap().is_some();
+                if pending {
+                    assert_eq!(committed, !restore)
+                }
+                assert_eq!(
+                    fs::read(&policy.primary).unwrap(),
+                    if committed { next } else { original }
+                );
+                assert_eq!(
+                    fs::read(lock.config_path()).unwrap(),
+                    if committed {
+                        b"# new".as_slice()
+                    } else {
+                        b"# old\n".as_slice()
+                    }
+                );
+                assert_eq!(lock.boot.join("EFI/BOOT/BOOTX64.EFI").is_file(), committed);
+                assert!(!lock.journal_path().exists());
+                assert!(stop < 256);
+            }
+        }
+    }
+
+    #[test]
+    fn replacement_restores_presence_and_bytes_or_keeps_durable_backups() {
+        for old in [None, Some(b"invalid menu\xff".as_slice())] {
+            for restore in [true, false] {
+                let (_boot, lock, policy) = fixture();
+                if let Some(bytes) = old {
+                    fs::write(lock.config_path(), bytes).unwrap()
+                } else {
+                    fs::remove_file(lock.config_path()).unwrap()
+                }
+                let original = image(ZERO);
+                let mut next = original.clone();
+                next.push(1);
+                let record = super::super::InstalledLoader {
+                    loader: "limine_x64.efi".into(),
+                    target: "UEFI/x86-64/x86-64".into(),
+                    enrolled: false,
+                };
+                let mut fail = |step, _: &Path| {
+                    if step == PublishStep::ConfigNamed {
+                        Err(io::Error::other("stop"))
+                    } else {
+                        Ok(())
+                    }
+                };
+                assert!(
+                    publish_initial(
+                        &lock,
+                        old,
+                        b"# new",
+                        &policy.primary,
+                        &next,
+                        &record,
+                        Some(hash_bytes(&original)),
+                        initial_fallback(Some(&policy), &lock, b"# new", &next).unwrap(),
+                        &mut fail
+                    )
+                    .is_err()
+                );
+                assert_eq!(fs::read(lock.config_path()).unwrap(), b"# new");
+                let report = lock
+                    .recover_enrollment_for(
+                        &policy.primary,
+                        if restore {
+                            RecoveryAction::RestorePrevious
+                        } else {
+                            RecoveryAction::Finish
+                        },
+                        &mut NoObserver,
+                    )
+                    .unwrap()
+                    .unwrap();
+                assert_eq!(lock.boot.join("EFI/BOOT/BOOTX64.EFI").is_file(), !restore);
+                if restore {
+                    assert_eq!(fs::read(&policy.primary).unwrap(), original);
+                    assert_eq!(fs::read(lock.config_path()).ok().as_deref(), old);
+                    assert!(lock.installed_loader().unwrap().is_none());
+                } else {
+                    assert_eq!(fs::read(&policy.primary).unwrap(), next);
+                    assert_eq!(fs::read(report.rollback_image.unwrap()).unwrap(), original);
+                    assert_eq!(
+                        report
+                            .rollback_config
+                            .map(|p| fs::read(p).unwrap())
+                            .as_deref(),
+                        old
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
     fn initial_installation_resumes_without_a_previous_loader_or_touching_the_shared_fallback() {
         for enrolled in [false, true] {
             let (boot, lock, policy) = fixture();
@@ -1448,6 +1705,8 @@ mod tests {
                     &policy.primary,
                     &efi,
                     &record,
+                    None,
+                    FallbackPlan::default(),
                     &mut fail,
                 )
                 .is_err()
@@ -1525,6 +1784,7 @@ mod tests {
         };
         let menu = Document::parse("# first install\n").unwrap();
         let install = || Installation {
+            replacement: None,
             binary: &policy.primary,
             source: &image_source,
             runner: None,
@@ -1649,6 +1909,8 @@ mod tests {
             &policy.primary,
             &rebuilt,
             &record,
+            None,
+            FallbackPlan::default(),
             &mut NoObserver,
         )
         .unwrap();

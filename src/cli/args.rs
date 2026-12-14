@@ -53,7 +53,7 @@ pub(super) enum Color {
 pub(super) enum Operation {
     /// List the effective menu and default for a boot target.
     List(Inspection),
-    /// Check configuration syntax and static boot requirements.
+    /// Check the detected menu and targets, or validate a separate configuration.
     Check(Check),
     /// Show an entry's fields, files, and checksums.
     #[command(after_help = "Example: limine-bootsmith show 'Arch Linux/linux' --resolve")]
@@ -94,7 +94,7 @@ pub(super) enum Operation {
     /// Update entries from completed manifests.
     #[command(after_help = "Example: limine-bootsmith deploy ./linux.toml --dry-run")]
     Deploy {
-        /// TOML manifest paths. Use - to read one manifest from stdin.
+        /// TOML manifest paths, or - to read one manifest from stdin.
         #[arg(required = true, value_name = "MANIFEST")]
         manifests: Vec<PathBuf>,
         #[command(flatten)]
@@ -105,6 +105,9 @@ pub(super) enum Operation {
     Maintenance(Maintenance),
     /// Install Bootsmith's Limine loader and build its first menu.
     Install {
+        /// Replace the selected Limine loader and discard all menu entries after backup.
+        #[arg(long)]
+        force: bool,
         /// Preview the target ESP and deployment without writing.
         #[arg(long)]
         dry_run: bool,
@@ -166,10 +169,10 @@ pub(super) enum RecoveryPhase {
 
 #[derive(Args)]
 pub(super) struct Check {
-    /// Read FILE, or use - to read stdin.
+    /// Read FILE or - for stdin. Independent sources need --target or --syntax-only.
     #[arg(long, value_name = "FILE")]
     pub config: Option<PathBuf>,
-    /// Check this boot target instead of the targets in settings. May be repeated.
+    /// Check a boot target in place of the targets in settings (repeatable).
     #[arg(long, value_name = "FIRMWARE/CPU/LOADER")]
     pub target: Vec<String>,
     /// Check syntax without selecting a boot target.
@@ -532,7 +535,7 @@ impl Operation {
             Self::Menu(Menu::Default { dry_run, .. } | Menu::Timeout { dry_run, .. })
             | Self::Maintenance(Maintenance::Prune { dry_run })
             | Self::Update { dry_run, .. }
-            | Self::Install { dry_run }
+            | Self::Install { dry_run, .. }
             | Self::Reset { dry_run, .. }
             | Self::Rebuild { dry_run, .. }
             | Self::Cleanup { dry_run, .. } => *dry_run,

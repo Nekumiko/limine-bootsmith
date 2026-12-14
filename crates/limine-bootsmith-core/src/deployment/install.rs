@@ -23,6 +23,7 @@ pub(super) const ENROLLED: &str = ".limine-bootsmith.enrolled";
 
 /// Bootstrap a loader from the packaged image, optionally enrolling and signing it.
 pub struct Installation<'a> {
+    pub replacement: Option<Blake2bDigest>,
     pub binary: &'a Path,
     pub source: &'a Path,
     pub runner: Option<&'a mut dyn EnrollmentRunner>,
@@ -106,6 +107,7 @@ impl Installation<'_> {
     pub(super) fn reborrow(&mut self) -> Installation<'_> {
         Installation {
             binary: self.binary,
+            replacement: self.replacement,
             source: self.source,
             runner: self
                 .runner
@@ -135,7 +137,49 @@ impl Installation<'_> {
         };
         let directory = config.parent().expect("deployment config has a parent");
         let filename = enrollment_filename(boot, directory, config, self.binary)?;
-        if volume.exists(self.binary)? {
+        if let Some(expected) = self.replacement {
+            let previous = volume.read(self.binary)?;
+            if hash_bytes(&previous) != expected
+                || EfiImage::parse(&previous)?.architecture != target.loader()
+            {
+                return Err(PublishError::RecoveryIdentity);
+            }
+            let digest = enrolled_digest(&previous)?;
+            let signed = EfiImage::parse(&previous)?.signed;
+            if signed || digest != Blake2bDigest::from_bytes([0; 64]) {
+                let signer = context
+                    .resolver
+                    .fallback()
+                    .and_then(|f| f.signer.as_ref())
+                    .filter(|_| self.runner.is_some())
+                    .ok_or_else(|| {
+                        PublishError::Configuration(
+                            "signed replacement requires enrollment credentials".into(),
+                        )
+                    })?;
+                if signed {
+                    signer.verify(self.binary)?;
+                }
+                if digest != Blake2bDigest::from_bytes([0; 64]) {
+                    let fallback = boot.join("EFI/BOOT").join(
+                        super::fallback_filename(target.loader())
+                            .ok_or(PublishError::RecoveryIdentity)?,
+                    );
+                    if fallback == self.binary
+                        || volume.read(&fallback).ok().as_ref() != Some(&previous)
+                        || volume
+                            .read(&fallback.with_file_name("limine.conf"))
+                            .ok()
+                            .as_deref()
+                            .map(hash_bytes)
+                            != Some(digest)
+                    {
+                        return Err(PublishError::Configuration("enrolled replacement needs an independent identical signed fallback with its matching sibling menu".into()));
+                    }
+                    signer.verify(&fallback)?;
+                }
+            }
+        } else if volume.exists(self.binary)? {
             return Err(PublishError::Configuration(format!(
                 "installation destination {} is already in use; choose an empty destination or update the existing installation",
                 self.binary.display()
@@ -153,14 +197,14 @@ impl Installation<'_> {
             || installed.as_ref().is_some_and(|record| {
                 record.loader != wanted.loader
                     || record.target != wanted.target
-                    || record.enrolled != wanted.enrolled
+                    || (record.enrolled && !wanted.enrolled)
             })
         {
             return Err(PublishError::RecoveryIdentity);
         }
         let owned = installed.is_some() || owned_enrollment;
         if !owned
-            && (volume.exists(config)?
+            && ((self.replacement.is_none() && volume.exists(config)?)
                 || volume.exists(&directory.join(super::enrollment::RollbackRecord::NAME))?
                 || volume.exists(&directory.join(super::fallback::OWNERSHIP))?)
         {
@@ -173,6 +217,9 @@ impl Installation<'_> {
             Ok(handle) => {
                 for entry in fs::read_dir(descriptor_path(&handle))? {
                     let name = entry?.file_name();
+                    if self.replacement.is_some() && name == filename {
+                        continue;
+                    }
                     if owned && name == super::fallback::PREVIOUS_BINARY {
                         continue;
                     }
@@ -214,6 +261,18 @@ impl Installation<'_> {
         Ok((image, wanted))
     }
 
+    fn backup_space(&self, volume: &MountedRoot, config: u64) -> Result<u64, PublishError> {
+        if self.replacement.is_none() {
+            return Ok(0);
+        }
+        Ok(config.saturating_add(
+            volume
+                .file(self.binary)?
+                .metadata()?
+                .len()
+                .saturating_mul(2),
+        ))
+    }
     pub(super) fn preview(
         &self,
         volume: &MountedRoot,
@@ -229,7 +288,17 @@ impl Installation<'_> {
             Err(error) if error.kind() == io::ErrorKind::NotFound => 0,
             Err(error) => return Err(error.into()),
         };
-        Ok(install_space(menu.to_string().len(), image.len(), previous))
+        let size = install_space(menu.to_string().len(), image.len(), previous);
+        let fallback = if context.resolver.fallback().is_some_and(|p| p.enabled) {
+            (menu.to_string().len() as u64 + image.len() as u64)
+                .saturating_mul(6)
+                .saturating_add(256 * 1024)
+        } else {
+            0
+        };
+        Ok(size
+            .saturating_add(fallback)
+            .saturating_add(self.backup_space(volume, previous)?))
     }
 }
 
@@ -248,6 +317,7 @@ impl LockedConfig {
         read_installed_loader(&self.volume, &self.directory)
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn install_loader(
         &self,
         install: Installation<'_>,
@@ -268,6 +338,7 @@ impl LockedConfig {
             artifacts,
         )?;
         let config = menu.to_string();
+        let extra = install.backup_space(&self.volume, observed.map_or(0, |b| b.len() as u64))?;
         if let Some(runner) = install.runner {
             let draft = self.host_draft()?;
             fs::write(draft.path(), &image)?;
@@ -281,13 +352,26 @@ impl LockedConfig {
                 return Err(PublishError::InvalidEnrollment);
             }
         }
+        let fallback = super::fallback::initial_fallback(
+            context.resolver.fallback(),
+            self,
+            config.as_bytes(),
+            &image,
+        )?;
+        let extra = extra.saturating_add(fallback.extra_bytes(
+            &self.volume,
+            &self.config,
+            config.len(),
+            true,
+        )?);
         self.check_space(
             artifacts,
             install_space(
                 config.len(),
                 image.len(),
                 observed.map_or(0, |bytes| bytes.len() as u64),
-            ),
+            )
+            .saturating_add(extra),
             minimum_free,
         )?;
         let mut report = self.publish_assets(artifacts, observer)?;
@@ -299,8 +383,12 @@ impl LockedConfig {
             install.binary,
             &image,
             &record,
+            install.replacement,
+            fallback,
             observer,
         )?;
+        report.rollback_config = committed.rollback_config;
+        report.rollback_image = committed.rollback_image;
         report.config_changed = committed.config_changed;
         report.binary_changed = committed.binary_changed;
         report.warnings.extend(committed.warnings);

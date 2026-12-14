@@ -388,3 +388,49 @@ fn snapshot_read_errors_are_operational_failures() {
         assert_eq!(result["error"]["code"], "operation_failed");
     }
 }
+
+#[test]
+fn standard_layout_without_build_tools_reads_only_the_effective_menu() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+    let dir = root.join("efi/LIMINE");
+    fs::create_dir_all(&dir).unwrap();
+    let menu = dir.join("Limine.CONF");
+    fs::write(&menu, CLEAN).unwrap();
+    fs::write(root.join("limine.conf"), b"\xff").unwrap();
+    let mut image = vec![0; 320];
+    image[..2].copy_from_slice(b"MZ");
+    image[60..64].copy_from_slice(&64u32.to_le_bytes());
+    image[64..68].copy_from_slice(b"PE\0\0");
+    image[68..70].copy_from_slice(&0x8664u16.to_le_bytes());
+    image[84..86].copy_from_slice(&240u16.to_le_bytes());
+    image[88..90].copy_from_slice(&0x20bu16.to_le_bytes());
+    image[156..158].copy_from_slice(&10u16.to_le_bytes());
+    image.extend(format!("++CONFIG_B2SUM_SIGNATURE++{}", "0".repeat(128)).bytes());
+    fs::write(dir.join("LIMINE_X64.EFI"), image).unwrap();
+    let settings = root.join("settings.toml");
+    fs::write(&settings, "").unwrap();
+    let run = || {
+        command()
+            .env("PATH", "")
+            .arg("--boot-root")
+            .arg(root)
+            .arg("--settings")
+            .arg(&settings)
+            .arg("--json")
+            .output()
+            .unwrap()
+    };
+    let report = envelope(&run(), 0);
+    assert_eq!(report["result"]["source"], menu.to_str().unwrap());
+    assert_eq!(report["result"]["targets"], serde_json::json!([EFI]));
+    assert_eq!(fs::read_dir(&dir).unwrap().count(), 2);
+    assert_eq!(fs::read_dir(root).unwrap().count(), 3);
+    fs::write(dir.join("limine.conf"), CLEAN).unwrap();
+    assert!(
+        envelope(&run(), 1)["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("ambiguous")
+    );
+}

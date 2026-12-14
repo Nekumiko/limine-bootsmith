@@ -103,7 +103,17 @@ pub(super) fn run() -> ExitCode {
             ) {
                 Settings::for_bound_command(settings, &args).map(Some)
             } else {
-                Settings::for_operation(settings, &args.command)
+                match &args.command {
+                    Operation::List(i) | Operation::Show { inspection: i, .. }
+                        if i.config.is_none() =>
+                    {
+                        settings
+                            .unwrap_or_default()
+                            .read_binding(&args, i.target.is_none())
+                            .map(Some)
+                    }
+                    _ => Settings::for_operation(settings, &args.command),
+                }
             };
             let settings = match settings {
                 Ok(settings) => settings,
@@ -125,17 +135,6 @@ pub(super) fn run() -> ExitCode {
 
 fn execute(operation: &Operation, settings: Option<Settings>) -> Outcome<ResultOutput> {
     match operation {
-        Operation::Hook {
-            phase: HookPhase::Bootstrap,
-        } if settings
-            .as_ref()
-            .is_some_and(|settings| !settings.initial_installation) =>
-        {
-            Ok(ResultOutput::new(
-                "No first Limine deployment is needed.",
-                json!({}),
-            ))
-        }
         Operation::List(inspection) => {
             let (path, target) = Settings::inspection(settings.as_ref(), inspection)?;
             inspect_list(&inspect_config(&path)?.semantic(target)?)
@@ -203,10 +202,35 @@ fn mutate(operation: &Operation, mut settings: Settings) -> Outcome<ResultOutput
         return publication_output(report, None, None);
     }
     let installation = settings.initial_installation;
-    let register = installation || matches!(operation, Operation::Install { .. });
-    if register {
+    let bootstrap = matches!(
+        operation,
+        Operation::Hook {
+            phase: HookPhase::Bootstrap
+        }
+    );
+    let install = matches!(operation, Operation::Install { .. });
+    let register = installation || install || bootstrap;
+    // Owned bootstrap must publish deferred kernel changes even if NVRAM is unavailable.
+    if (installation || install) && !settings.pending_installation {
         firmware::require_disk_menu()?;
         settings.check_installation_registration()?;
+        if !installation && settings.owned_installation && settings.config.is_file() {
+            if dry_run {
+                settings.verify_installed_pair()?;
+            } else {
+                let lock = settings.lock()?;
+                settings.bind_installed_loader(&lock)?;
+                settings.register_installation()?;
+            }
+            return Ok(ResultOutput::new(
+                if dry_run {
+                    "Checked installed menu and firmware registration inputs"
+                } else {
+                    "Verified installed menu and firmware registration"
+                },
+                json!({"config":settings.config,"rebuilt":false}),
+            ));
+        }
     }
     let (install_lock, recovered_installation) = if installation && !dry_run {
         let scope = settings.scope()?;
@@ -221,6 +245,16 @@ fn mutate(operation: &Operation, mut settings: Settings) -> Outcome<ResultOutput
         )?;
         if report.is_some() {
             settings.finish_initial_installation(&lock)?;
+        }
+        if report.is_some() && !bootstrap {
+            let mut output = publication_output(report, None, None)?;
+            if let Err(e) = settings.register_installation() {
+                output.partial = true;
+                output.warnings.push(format!(
+                    "retry firmware registration with limine-bootsmith install: {e}"
+                ));
+            }
+            return Ok(output);
         }
         (Some(lock), report)
     } else {
@@ -262,16 +296,22 @@ fn mutate(operation: &Operation, mut settings: Settings) -> Outcome<ResultOutput
         let details = !matches!(operation, Operation::Cleanup { details: false, .. });
         return prune_output(report, dry_run, details);
     }
-    if let Some(enrollment) = &settings.enrollment
-        && !settings.initial_installation
-    {
-        enrollment.check_inferred_signer()?;
+    if let Some(enrollment) = &settings.enrollment {
+        if settings.initial_installation || settings.owned_installation {
+            enrollment.check_inputs()?;
+        }
+        if !settings.initial_installation {
+            enrollment.check_inferred_signer()?;
+        }
     }
     let mut manifest_text = String::new();
     let source = match operation {
+        _ if settings.replacement.is_some() => MenuSource::Reset,
         Operation::Update { .. } | Operation::Install { .. } => MenuSource::CreateIfMissing,
         Operation::Reset { .. } => MenuSource::Reset,
-        Operation::Hook { .. } if installation => MenuSource::CreateIfMissing,
+        Operation::Hook { .. } if installation || settings.owned_installation => {
+            MenuSource::CreateIfMissing
+        }
         _ => MenuSource::Existing,
     };
     let package = match operation {
@@ -503,6 +543,7 @@ fn publication_mode<'a>(
 ) -> PublicationMode<'a> {
     if let Some(source) = source {
         PublicationMode::Install(Installation {
+            replacement: settings.replacement,
             binary: settings.loader_path().expect("installation loader bound"),
             source,
             runner,
@@ -552,9 +593,9 @@ fn publication_output(
     let (mut text, value) = match preview {
         Some(would_change) => (
             if would_change {
-                "Preview: deployment would change."
+                "Preview: deployment would change"
             } else {
-                "Preview: already current."
+                "Preview: already current"
             }
             .to_owned(),
             json!({"would_change": would_change}),
@@ -565,9 +606,9 @@ fn publication_output(
             });
             (
                 if changed {
-                    "Published deployment."
+                    "Published deployment"
                 } else {
-                    "Already current."
+                    "Already current"
                 }
                 .to_owned(),
                 json!({"changed": changed}),
@@ -660,15 +701,15 @@ fn prune_output(report: PruneReport, preview: bool, details: bool) -> Outcome<Re
     let records = report.stale_records.len();
     if assets + backups + records == 0 {
         human.push_str(if preview {
-            "\n  No files eligible for cleanup."
+            "\n  No files eligible for cleanup"
         } else {
-            "\n  No files removed."
+            "\n  No files removed"
         });
     } else {
         let verb = if preview { "Would remove" } else { "Removed" };
         write!(
             human,
-            "\n  {verb} {assets} managed artifacts, {backups} backups and {records} stale inventory records."
+            "\n  {verb} {assets} managed artifacts, {backups} backups and {records} stale inventory records"
         )?;
     }
     let referenced = report
@@ -700,7 +741,7 @@ fn prune_output(report: PruneReport, preview: bool, details: bool) -> Outcome<Re
                 "\n  Artifacts with no references in scanned menus  {unconfirmed}"
             )?;
         }
-        human.push_str("\n  Use cleanup --complete-inventory once settings account for every boot menu and volume that can use these files.");
+        human.push_str("\n  Use cleanup --complete-inventory once settings account for every boot menu and volume that can use these files");
     }
     if details {
         if report
@@ -708,7 +749,7 @@ fn prune_output(report: PruneReport, preview: bool, details: bool) -> Outcome<Re
             .iter()
             .any(|reason| reason == REFERENCED_BACKUP)
         {
-            human.push_str("\n  A retained boot menu still references an older backup.");
+            human.push_str("\n  A retained boot menu still references an older backup");
         }
         for (label, paths) in [
             ("Managed artifacts", report.assets.removed.as_slice()),
@@ -824,7 +865,7 @@ fn discover_hook_entries(
         settings.loader_path(),
         &options.group,
         options.command_line.as_ref(),
-        settings.is_recovery(),
+        settings,
     )?;
     options.additional_entries = discovery.batches;
     Ok(discovery.warnings)
@@ -929,7 +970,7 @@ fn preview_update(
         }
     };
     let fresh = source == MenuSource::Reset || before.is_none();
-    let empty = Document::parse("")?;
+    let empty = Document::parse(if fresh { "timeout: 5\n" } else { "" })?;
     let current = if fresh {
         &empty
     } else {
@@ -1014,7 +1055,7 @@ fn preview_update(
         fresh_menu_preview_text(settings, &candidate.menu, &builds, source)?
     } else {
         format!(
-            "Checked {} on {}\nPlanned {} kernel builds.",
+            "Checked {} on {}\nPlanned {} kernel builds",
             terminal(&settings.config.display().to_string()),
             terminal(&settings.boot.display().to_string()),
             builds.len(),
@@ -1023,6 +1064,23 @@ fn preview_update(
     if settings.initial_installation {
         let loader = settings.loader_path().expect("installation loader bound");
         let source = settings.installation_source()?;
+        if settings.replacement.is_some() {
+            write!(
+                human,
+                "\n  Replace {} loader and sibling menu. All previous menu entries will be absent.\n  Backup  {}/.limine-bootsmith-replacements/\n  Signing  {}\n  Create fallback only in an empty location. Verify or append firmware entry. Builds are planned only",
+                if settings.owned_installation {
+                    "owned"
+                } else {
+                    "unowned"
+                },
+                terminal(&loader.parent().unwrap().display().to_string()),
+                if settings.enrollment.is_some() {
+                    "enroll and sign"
+                } else {
+                    "unsigned"
+                }
+            )?;
+        }
         write!(
             human,
             "\n  EFI loader  {}\n  EFI source  {}",
@@ -1079,6 +1137,9 @@ fn preview_update(
                 .sum(),
         },
     );
+    if settings.initial_installation {
+        output.data["installation"] = json!({"replacement":settings.replacement.is_some(),"owned":settings.owned_installation,"enroll_and_sign":settings.enrollment.is_some(),"backup_directory":settings.replacement.map(|_|settings.config.with_file_name(".limine-bootsmith-replacements")),"fallback_if_free":settings.maintains_fallback(),"firmware":"reuse_or_append","builds_verified":false});
+    }
     output.warnings = warnings;
     Ok(output)
 }
@@ -1292,7 +1353,7 @@ fn hook_targets(
 ) -> Outcome<HookTargets> {
     let mut targets = match phase {
         HookPhase::Rebuild => read_targets(input, inventory)?,
-        HookPhase::UpdateAll => HookTargets {
+        HookPhase::Bootstrap | HookPhase::UpdateAll => HookTargets {
             request: update_build_request(inventory, package),
             unavailable: BTreeSet::new(),
         },
@@ -1340,13 +1401,17 @@ fn execute_hook(
     if matches!(phase, HookPhase::CaptureRemovals) {
         let queued = record_removals(lock, machine, io::stdin().lock(), &inventory)?;
         return Ok(ResultOutput::new(
-            "Recorded kernel removal intent.",
+            "Recorded kernel removal intent",
             json!({
                 "queued": queued.into_iter().map(|base| base.to_string()).collect::<Vec<_>>(),
             }),
         ));
     }
-    let targets = hook_targets(phase, installation, &inventory, package, io::stdin().lock())?;
+    let rebuild_all = installation
+        || (settings.owned_installation
+            && source == MenuSource::CreateIfMissing
+            && !settings.config.try_exists()?);
+    let targets = hook_targets(phase, rebuild_all, &inventory, package, io::stdin().lock())?;
     if installation && !targets.unavailable.is_empty() {
         return Err(io::Error::other(format!(
             "cannot complete installation because the pacman kernel targets are missing from the installed inventory: {}",
@@ -1371,7 +1436,7 @@ fn execute_hook(
                 .ok_or_else(|| update_config_error("limine.conf is missing"))?,
         )
     };
-    let empty = Document::parse("")?;
+    let empty = Document::parse(if fresh { "timeout: 5\n" } else { "" })?;
     let current = if fresh {
         &empty
     } else {
@@ -1450,6 +1515,23 @@ fn execute_hook(
             error.into()
         }
     })?;
+    let mut result = result;
+    if result.failures.is_empty()
+        && !settings.local_output
+        && !settings.is_recovery()
+        && let Some(line) = &options.command_line
+        && let Err(error) = lock
+            .write_state(
+                &format!("cmdline-{machine}"),
+                Some(line.as_str().as_bytes()),
+            )
+            .map_err(io::Error::other)
+            .and_then(|_| settings.save_snapshot_line(machine, line.as_str()))
+    {
+        result
+            .warnings
+            .push(format!("could not save kernel command line: {error}"));
+    }
     let retention_warnings = result
         .publication
         .retention
@@ -1465,7 +1547,7 @@ fn execute_hook(
     output.warnings.extend(result.warnings);
     output.data["built"] = json!(result.built);
     if result.built > 0 {
-        output.human = format!("Built {} kernel images.\n{}", result.built, output.human);
+        output.human = format!("Built {} kernel images\n{}", result.built, output.human);
     }
     output.warnings.extend(warnings);
     include_menu_changes(&mut output, &result.summary);
@@ -1503,13 +1585,27 @@ fn execute_hook(
 }
 
 fn update_config_error(error: impl std::fmt::Display) -> Box<dyn Error> {
-    io::Error::other(format!("{error}. Correct limine.conf and rerun update, or preview a fresh menu with limine-bootsmith reset --dry-run")).into()
+    io::Error::other(format!("{error}. Correct limine.conf and rerun update, or preview a fresh menu with 'limine-bootsmith reset --dry-run'.")).into()
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use limine_bootsmith::arch::InstalledKernel;
+
+    #[test]
+    fn owned_bootstrap_rebuilds_every_kernel_without_first_install_mode() {
+        let inventory = KernelInventory::new([InstalledKernel::new(
+            "6.1",
+            "linux".parse().unwrap(),
+            "/modules/6.1".into(),
+        )
+        .unwrap()])
+        .unwrap();
+        let targets =
+            hook_targets(HookPhase::Bootstrap, false, &inventory, None, io::empty()).unwrap();
+        assert_eq!(targets.request, RebuildRequest::All);
+    }
 
     #[test]
     fn installing_from_a_rebuild_hook_widens_the_request_and_keeps_missing_targets() {

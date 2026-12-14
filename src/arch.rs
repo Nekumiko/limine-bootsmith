@@ -516,7 +516,7 @@ impl HookOptions {
         )?;
         if line.is_none() && self.require_command_line {
             return Err(io::Error::other(
-                "no shared kernel command line; set hook.cmdline or a kernel cmdline replacement",
+                "no shared kernel command line. Supply /etc/kernel/cmdline, hook.cmdline or a kernel cmdline replacement",
             )
             .into());
         }
@@ -972,7 +972,7 @@ fn run_hook_impl(
         .into());
     }
     let mut snapshot_removed = BTreeSet::new();
-    let mut snapshot_rebuilt = BTreeSet::new();
+    let mut rebuilt_keys = BTreeSet::new();
     let mut replace_snapshot_default = false;
     for (base, entries) in ready {
         if failed.contains(base) {
@@ -995,7 +995,9 @@ fn run_hook_impl(
         }
         if snapshot {
             snapshot_removed.extend(removals.iter().map(KernelKey::legacy_tag));
-            snapshot_rebuilt.extend(keys);
+        }
+        if snapshot || fresh {
+            rebuilt_keys.extend(keys);
         }
         manifests.push(store.persist(
             &options.group,
@@ -1100,6 +1102,26 @@ fn run_hook_impl(
                 warnings: Vec::new(),
             }
         };
+        if fresh && !snapshot && (installing || !rebuilt_keys.is_empty()) {
+            let view = candidate
+                .menu
+                .semantic(context.scope.targets()[0])
+                .map_err(io::Error::other)?;
+            match view.default_entry() {
+                DefaultEntry::Absent => {
+                    let selection = rebuilt_default(&view, machine, &rebuilt_keys, |_| Ok(()))?;
+                    candidate.menu = set_default(&candidate.menu, context.scope, &selection)
+                        .map_err(|e| HookError::InvalidConfig(e.to_string()))?
+                        .document;
+                }
+                DefaultEntry::Resolved { entry, .. } if !entry.is_directory() => {}
+                _ => {
+                    return Err(HookError::InvalidConfig(
+                        "installation default must select a bootable entry".into(),
+                    ));
+                }
+            }
+        }
         if snapshot {
             let view = candidate
                 .menu
@@ -1125,7 +1147,7 @@ fn run_hook_impl(
                 _ => false,
             };
             if !usable {
-                let selection = snapshot_default(&view, machine, &snapshot_rebuilt, check)?;
+                let selection = rebuilt_default(&view, machine, &rebuilt_keys, check)?;
                 candidate.menu = set_default(&candidate.menu, context.scope, &selection)
                     .map_err(|error| HookError::InvalidConfig(error.to_string()))?
                     .document;
@@ -1284,7 +1306,7 @@ fn verify_snapshot_entry<'a>(
     Ok(())
 }
 
-fn snapshot_default<'a>(
+fn rebuilt_default<'a>(
     view: &'a crate::config::semantic::SemanticConfig,
     machine: MachineId,
     rebuilt: &BTreeSet<KernelKey>,
@@ -1318,7 +1340,7 @@ fn snapshot_default<'a>(
         format!(" ({})", rejected.join(", "))
     };
     Err(HookError::InvalidConfig(format!(
-        "no rebuilt snapshot kernel can become the default{detail}"
+        "no rebuilt normal kernel can become the default{detail}"
     )))
 }
 
@@ -1615,7 +1637,7 @@ fn linux_command_line(
     Ok((Some(output.trim().parse()?), initrds))
 }
 
-fn kernel_arguments(text: &str) -> impl Iterator<Item = &str> {
+pub fn kernel_arguments(text: &str) -> impl Iterator<Item = &str> {
     let mut remaining = text.trim_start_matches(char::is_whitespace);
     std::iter::from_fn(move || {
         if remaining.is_empty() {

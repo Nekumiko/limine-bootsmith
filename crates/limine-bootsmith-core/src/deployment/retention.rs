@@ -622,6 +622,13 @@ impl RetentionScan<'_> {
                 .blockers
                 .push("a retained config references an older backup".into());
         }
+        if self
+            .volume
+            .directory(&self.directory.join(super::fallback::REPLACEMENTS))
+            .is_ok()
+        {
+            coverage.add_gap("replacement backups may reference managed assets");
+        }
         if coverage.gaps().is_empty() {
             report.retired_pairs.clone_from(&paths.expired_pairs);
         }

@@ -126,6 +126,8 @@ impl TestEsp {
 
     fn inputs(&self, options: Vec<firmware::LoadOption>) -> DiscoveryInputs {
         DiscoveryInputs {
+            os: true,
+            recovery: true,
             esps: [
                 (BOOT.into(), self.boot.clone()),
                 (INSTALLER_ESP.into(), self.installer.clone()),
@@ -524,4 +526,30 @@ fn secure_boot_requires_signature_tables_on_both_package_files() {
         RecoveryUpdate::Omit
     ));
     assert!(warnings[0].contains("requires signatures on the UKI and root.addon.efi"));
+}
+
+#[test]
+fn recovery_and_external_os_scans_are_independent() {
+    let fixture = TestEsp::new();
+    fs::write(
+        fixture.installer.join(RECOVERY),
+        uki(b"IMAGE_ID=cachyos-recovery\n"),
+    )
+    .unwrap();
+    fs::write(
+        fixture.installer.join(ADDON),
+        efi(&[(".cmdline", b"root=UUID=fixture")]),
+    )
+    .unwrap();
+    fs::write(fixture.boot.join("vendor.efi"), uki(b"IMAGE_ID=vendor\n")).unwrap();
+    for os in [true, false] {
+        for recovery in [true, false] {
+            let mut input = fixture.inputs(vec![registration(1, BOOT, "vendor.efi")]);
+            input.os = os;
+            input.recovery = recovery;
+            let mut options = HookOptions::new(fixture.group.clone());
+            let found = fixture.discover(&Document::parse("").unwrap(), &mut options, input);
+            assert_eq!(found.batches.len(), usize::from(os) + usize::from(recovery));
+        }
+    }
 }

@@ -52,7 +52,7 @@ pub(super) fn run(settings: Settings, args: &Cli, phase: RecoveryPhase) -> Outco
         validate_kernels(io::stdin().lock(), &inventory)?;
         fs::File::open(settings.loader_path().expect("recovery loader"))?;
         return Ok(ResultOutput::new(
-            "Validated the snapshot kernel.",
+            "Validated the snapshot kernel",
             json!({}),
         ));
     }
@@ -223,7 +223,7 @@ pub(super) fn run(settings: Settings, args: &Cli, phase: RecoveryPhase) -> Outco
         }),
     )?;
     let mut output = publication_output(Some(publication), None, recovered)?;
-    output.human = format!("Used the {source}.\n{}", output.human);
+    output.human = format!("Used the {source}\n{}", output.human);
     output.data["menu_source"] = json!(source);
     output.warnings.extend(failures);
     output.warnings.extend(warnings);

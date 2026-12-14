@@ -149,6 +149,8 @@ fn prune_data(report: &PruneReport) -> Outcome<Value> {
     }))
 }
 
+// Omit the final period on standalone status lines, labels, and short
+// diagnostics. Use full punctuation in explanations with multiple sentences.
 pub(super) struct ResultOutput {
     pub human: String,
     pub data: Value,

@@ -359,7 +359,7 @@ fn check_autoboot(
             Err(_) => return, // The visibility error is reported at its own location.
             _ => {
                 findings.add(on_option("unresolved_default", Severity::Warning,
-                    format!("default_entry {:?} selects no visible row. Use #N for duplicate sibling titles, starting at #0",
+                    format!("default_entry {:?} selects no visible row. Use #N for duplicate sibling titles, starting at '#0'.",
                         option.expanded_value()), option));
                 return;
             }

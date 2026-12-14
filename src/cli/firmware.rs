@@ -14,7 +14,8 @@ const EFI_GLOBAL: &str = "8be4df61-93ca-11d2-aa0d-00e098032b8c";
 const LOADER_INTERFACE: &str = "4a67b082-0a4c-41cf-b6c7-440b29bb8c4f";
 
 fn variable(name: &str, guid: &str) -> io::Result<Vec<u8>> {
-    let bytes = fs::read(Path::new(VARS).join(format!("{name}-{guid}")))?;
+    let bytes = fs::read(Path::new(VARS).join(format!("{name}-{guid}")))
+        .map_err(|e| io::Error::new(e.kind(), format!("EFI variable {name}: {e}")))?;
     bytes
         .get(4..)
         .map(<[u8]>::to_vec)
@@ -37,9 +38,12 @@ pub(super) fn host_architecture() -> io::Result<Architecture> {
 }
 
 pub(super) fn secure_boot() -> Option<bool> {
-    match variable("SecureBoot", EFI_GLOBAL).ok()?.as_slice() {
-        [0] => Some(false),
-        [1] => Some(true),
+    match (
+        variable("SecureBoot", EFI_GLOBAL).ok()?.as_slice(),
+        variable("SetupMode", EFI_GLOBAL).ok()?.as_slice(),
+    ) {
+        ([0], [0] | [1]) => Some(false),
+        ([1], [0]) => Some(true),
         _ => None,
     }
 }
@@ -250,7 +254,7 @@ pub(super) fn load_options_text(bytes: &[u8]) -> Option<String> {
         .then(|| text.into())
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Clone, Debug, Deserialize)]
 pub(super) struct BlockVolume {
     #[serde(rename = "type")]
     pub kind: String,
@@ -325,7 +329,8 @@ impl BlockVolume {
 }
 
 pub(super) fn installation_esp(boot: &Path) -> io::Result<Option<BlockVolume>> {
-    let mut candidates = volumes()?.into_iter().filter(|volume| {
+    let disks = volumes()?;
+    let mut candidates = disks.iter().filter(|volume| {
         volume.kind == "part"
             && volume.fstype.as_deref() == Some("vfat")
             && volume.parttype.as_deref().is_some_and(|kind| {
@@ -341,7 +346,25 @@ pub(super) fn installation_esp(boot: &Path) -> io::Result<Option<BlockVolume>> {
     if candidates.next().is_some() {
         return Err(invalid("the ESP mount identifies multiple partitions"));
     }
-    Ok(result)
+    if let Some(selected) = result
+        && (selected.mountpoints.iter().flatten().count() != 1
+            || disks.iter().any(|other| {
+                other.path != selected.path
+                    && (other
+                        .uuid
+                        .as_ref()
+                        .zip(selected.uuid.as_ref())
+                        .is_some_and(|(a, b)| a.eq_ignore_ascii_case(b))
+                        || other
+                            .partuuid
+                            .as_ref()
+                            .zip(selected.partuuid.as_ref())
+                            .is_some_and(|(a, b)| a.eq_ignore_ascii_case(b)))
+            }))
+    {
+        return Err(invalid("ambiguous ESP mount, UUID or PARTUUID"));
+    }
+    Ok(result.cloned())
 }
 
 pub(super) fn register_limine(
@@ -351,8 +374,82 @@ pub(super) fn register_limine(
 ) -> io::Result<()> {
     if let Some(mut command) = limine_registration(boot, binary, identity)? {
         efibootmgr(&mut command)?;
+        if limine_registration(boot, binary, identity)?.is_some() {
+            return Err(invalid(
+                "firmware did not retain the active BootOrder entry",
+            ));
+        }
     }
     Ok(())
+}
+
+/// Check the first active route independently of whether a matching entry exists.
+pub(super) fn check_next_route(
+    boot: &Path,
+    binary: &Path,
+    identity: &EspIdentity,
+) -> io::Result<()> {
+    let next = match variable("BootNext", EFI_GLOBAL) {
+        Ok(bytes) => Some(u16::from_le_bytes(
+            bytes.try_into().map_err(|_| invalid("invalid BootNext"))?,
+        )),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => None,
+        Err(error) => return Err(error),
+    };
+    for id in next.into_iter().chain(boot_order()?) {
+        let option = match LoadOption::read(id) {
+            Ok(option) => option,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
+            Err(error) => {
+                return Err(io::Error::other(format!(
+                    "cannot verify next boot through Boot{id:04X}: {error}"
+                )));
+            }
+        };
+        if !option.active && next != Some(id) {
+            continue;
+        }
+        let same_partition = identity
+            .partition_uuid
+            .as_ref()
+            .is_some_and(|uuid| uuid.eq_ignore_ascii_case(&option.partition));
+        if same_partition && option.optional_data.is_empty() {
+            let relative = binary.strip_prefix(boot).map_err(io::Error::other)?;
+            if option
+                .file
+                .as_os_str()
+                .eq_ignore_ascii_case(relative.as_os_str())
+            {
+                return Ok(());
+            }
+            if option
+                .file
+                .as_os_str()
+                .eq_ignore_ascii_case("EFI/BOOT/BOOTX64.EFI")
+            {
+                let config = config_on(boot, &option.file.with_file_name("limine.conf"))?;
+                if let Some(config) = config {
+                    if fs::read(boot.join(&option.file))? == fs::read(binary)?
+                        && fs::read(&config)? == fs::read(binary.with_file_name("limine.conf"))?
+                    {
+                        return Ok(());
+                    }
+                    return Err(io::Error::other(format!(
+                        "Boot{id:04X} uses {} with {}. Select {} in firmware to boot the new menu",
+                        option.file.display(),
+                        config.display(),
+                        binary.display()
+                    )));
+                }
+            }
+        }
+        return Err(io::Error::other(format!(
+            "Boot{id:04X} precedes Bootsmith and loads {}. Choose {} in firmware to boot the new menu",
+            option.file.display(),
+            binary.display()
+        )));
+    }
+    Err(invalid("no active EFI boot route found"))
 }
 
 pub(super) fn check_limine_registration(
@@ -476,12 +573,16 @@ fn efibootmgr(command: &mut Command) -> io::Result<()> {
     }
 }
 
-pub(super) fn mounted_esps() -> Vec<(String, PathBuf, EspIdentity)> {
-    volumes()
-        .unwrap_or_default()
+pub(super) fn mounted_esps() -> io::Result<Vec<(String, PathBuf, EspIdentity)>> {
+    Ok(volumes()?
         .into_iter()
         .filter_map(|volume| {
-            if volume.fstype.as_deref() != Some("vfat") {
+            if volume.fstype.as_deref() != Some("vfat")
+                || !volume
+                    .parttype
+                    .as_deref()
+                    .is_some_and(|s| s.eq_ignore_ascii_case("c12a7328-f81f-11d2-ba4b-00a0c93ec93b"))
+            {
                 return None;
             }
             let partuuid = volume.partuuid?;
@@ -498,7 +599,7 @@ pub(super) fn mounted_esps() -> Vec<(String, PathBuf, EspIdentity)> {
             limine_bootsmith::deployment::verify_esp_volume(&root, &identity).ok()?;
             Some((partuuid, root.canonicalize().ok()?, identity))
         })
-        .collect()
+        .collect())
 }
 
 fn reject_smbios(bytes: &[u8]) -> io::Result<()> {
@@ -539,7 +640,10 @@ fn reject_smbios(bytes: &[u8]) -> io::Result<()> {
 
 pub(super) fn require_disk_menu() -> io::Result<()> {
     reject_smbios(&fs::read("/sys/firmware/dmi/tables/DMI").map_err(|error| {
-        io::Error::other(format!("cannot check SMBIOS boot configuration: {error}"))
+        io::Error::new(
+            error.kind(),
+            format!("cannot check SMBIOS boot configuration: {error}"),
+        )
     })?)
 }
 
@@ -583,7 +687,7 @@ pub(super) fn case_path(root: &Path, path: &Path) -> io::Result<Option<PathBuf>>
     Ok((current != root).then_some(current))
 }
 
-fn config_on(root: &Path, sibling: &Path) -> io::Result<Option<PathBuf>> {
+pub(super) fn config_on(root: &Path, sibling: &Path) -> io::Result<Option<PathBuf>> {
     for candidate in [
         sibling,
         Path::new("boot/limine/limine.conf"),
@@ -612,7 +716,66 @@ pub(super) fn detect() -> io::Result<Detected> {
 }
 
 pub(super) fn detect_for_update() -> io::Result<Detected> {
-    detect_installation(true)
+    match detect_installation(true) {
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {
+            require_disk_menu()?;
+            let boot = Path::new("/boot").canonicalize()?;
+            let Some(volume) = installation_esp(&boot)? else {
+                return Err(error);
+            };
+            let identity = EspIdentity {
+                filesystem_uuid: volume.uuid.ok_or_else(|| invalid("missing ESP UUID"))?,
+                partition_uuid: Some(
+                    volume
+                        .partuuid
+                        .ok_or_else(|| invalid("missing ESP PARTUUID"))?,
+                ),
+            };
+            limine_bootsmith::deployment::verify_esp_volume(&boot, &identity)
+                .map_err(io::Error::other)?;
+            if let Ok(partition) = running_partition()
+                && !partition.eq_ignore_ascii_case(identity.partition_uuid.as_ref().unwrap())
+            {
+                return Err(invalid(
+                    "running partition disagrees with /boot. Specify the deployment binding",
+                ));
+            }
+            let mut candidates = Vec::new();
+            for relative in ["EFI/limine/limine_x64.efi", "EFI/BOOT/BOOTX64.EFI"] {
+                let Some(loader) = case_path(&boot, Path::new(relative))? else {
+                    continue;
+                };
+                let bytes = fs::read(&loader)?;
+                if enrolled_digest(&bytes).is_err() {
+                    continue;
+                }
+                let pe = EfiImage::parse(&bytes)?;
+                let target = BootTarget::new(Firmware::Uefi, host_architecture()?, pe.architecture);
+                let config = config_on(&boot, &Path::new(relative).with_file_name("limine.conf"))?
+                    .unwrap_or_else(|| loader.with_file_name("limine.conf"));
+                candidates.push((loader, target, config));
+            }
+            if candidates.len() > 1 {
+                return Err(invalid(
+                    "multiple Limine loaders without direct boot evidence. Specify boot, loader, config, targets and ESP identity",
+                ));
+            }
+            let Some((loader, target, config)) = candidates.pop() else {
+                return Err(error);
+            };
+            Ok(Detected {
+                boot,
+                loader,
+                config,
+                target,
+                identity,
+                partition: volume
+                    .partn
+                    .ok_or_else(|| invalid("missing ESP partition number"))?,
+            })
+        }
+        other => other,
+    }
 }
 
 fn detect_installation(allow_missing_config: bool) -> io::Result<Detected> {
@@ -662,6 +825,8 @@ fn detect_installation(allow_missing_config: bool) -> io::Result<Detected> {
         return Err(invalid("mount the firmware ESP at one path"));
     };
     let boot = boot.canonicalize()?;
+    installation_esp(&boot)?
+        .ok_or_else(|| invalid("the firmware volume is not a mounted GPT ESP"))?;
     let identity = EspIdentity {
         filesystem_uuid: disk
             .uuid

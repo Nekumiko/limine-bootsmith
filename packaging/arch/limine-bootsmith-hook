@@ -1,14 +1,38 @@
 #!/usr/bin/bash
 set -euo pipefail
 
-if [[ $1 == refresh-packages ]]; then
-    phase=bootstrap
+pending=/var/lib/limine-bootsmith/first-install
+phase=$1
+if [[ $phase == refresh-packages ]]; then
+    phase=update-menu
     while IFS= read -r target; do
-        case "$target" in
-            limine|limine-git|cachyos-recovery|cachyos-recovery-legacy) phase=update-menu ;;
-        esac
+        if [[ $target == limine-bootsmith-hooks ]]; then
+            phase=bootstrap
+        fi
     done
+elif [[ -f $pending && $(<"$pending") == defer && ( $phase == rebuild || $phase == update-menu ) ]]; then
+    # Only the first transaction defers work to the 96 hook.
+    if [[ $phase == rebuild ]]; then
+        cat >/dev/null
+    fi
+    exit 0
+fi
+if [[ -f $pending && $phase != capture-removals ]]; then
+    if [[ $phase == rebuild ]]; then
+        cat >/dev/null
+    fi
+    phase=bootstrap
+fi
+if [[ $phase != bootstrap ]]; then
     exec /usr/bin/limine-bootsmith hook "$phase"
 fi
-
-exec /usr/bin/limine-bootsmith hook "$1"
+# Consume deferral before starting the CLI, including on interruption.
+if [[ -f $pending ]]; then
+    echo retry > "$pending"
+fi
+if /usr/bin/limine-bootsmith hook bootstrap; then
+    rm -f -- "$pending"
+else
+    printf '%s\n' 'The package transaction has completed. Check the boot path before rebooting. Retry with sudo /usr/share/libalpm/scripts/limine-bootsmith-hook bootstrap' >&2
+    exit 1
+fi

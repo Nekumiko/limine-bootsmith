@@ -305,6 +305,13 @@ fn local_output_builds_a_menu_and_artifacts_away_from_the_installed_boot() {
 
     let config_path = local.join("boot/limine.conf");
     let mut misplaced = fs::read_to_string(&config_path).unwrap();
+    assert!(misplaced.contains("timeout: 5"));
+    assert!(misplaced.contains("default_entry: Trial/linux"));
+    // Exercise preservation of an explicitly removed default during later updates.
+    misplaced = misplaced
+        .split_inclusive('\n')
+        .filter(|line| !line.starts_with("default_entry:"))
+        .collect();
     for contents in [b"early", b"extra"] {
         assert!(misplaced.contains(&hash_bytes(contents).to_string()));
     }
@@ -1131,7 +1138,13 @@ fn human_publication_handles_non_utf8_rollback_paths() {
             .output()
             .unwrap(),
     );
-    assert!(output.contains("Published deployment."));
+    assert!(
+        output
+            .lines()
+            .next()
+            .unwrap()
+            .ends_with("Published deployment")
+    );
     assert!(output.contains("Rollback config") && output.contains("boot-�"));
     assert!(
         fs::read_to_string(boot.join("limine.conf"))

@@ -1,7 +1,6 @@
 [Trigger]
 Type = Package
 Operation = Install
-Target = limine-bootsmith
 Target = limine-bootsmith-hooks
 
 [Trigger]

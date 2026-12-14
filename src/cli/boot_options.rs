@@ -46,6 +46,8 @@ struct UefiDiscovery<'a> {
 }
 
 struct DiscoveryInputs {
+    os: bool,
+    recovery: bool,
     esps: BTreeMap<String, PathBuf>,
     inventory: Option<String>,
     recovery_esp: Option<Outcome<RecoveryEsp>>,
@@ -86,42 +88,72 @@ impl Discovery {
         loader: Option<&Path>,
         group: &ManagedGroup,
         recovery_line: Option<&CommandLine>,
-        require_bindings: bool,
+        settings: &super::settings::Settings,
     ) -> Outcome<Self> {
+        let require_bindings = settings.is_recovery();
+        let os = settings.discover_os.unwrap_or(true);
+        let recovery = settings.discover_recovery.unwrap_or(true);
+        if !os && !recovery {
+            return Ok(Self::default());
+        }
+        let mut warnings = Vec::new();
         let boot = boot.canonicalize()?;
         let mut esps: BTreeMap<_, _> = firmware::mounted_esps()
+            .unwrap_or_else(|e| {
+                warnings.push(format!("ESP scan incomplete: {e}"));
+                Vec::new()
+            })
             .into_iter()
             .map(|(guid, root, _)| (guid.to_ascii_lowercase(), root))
             .collect();
         if !esps.values().any(|root| root == &boot) {
             esps.insert(String::new(), boot.clone());
         }
-        let inventory = Command::new("pacman")
-            .arg("-Qq")
-            .output()
-            .ok()
-            .filter(|output| output.status.success())
-            .and_then(|output| String::from_utf8(output.stdout).ok());
+        let inventory = recovery
+            .then(|| {
+                Command::new("pacman")
+                    .arg("-Qq")
+                    .output()
+                    .ok()
+                    .filter(|output| output.status.success())
+                    .and_then(|output| String::from_utf8(output.stdout).ok())
+            })
+            .flatten();
         let uefi = context
             .scope
             .targets()
             .iter()
             .any(|target| target.firmware() == Firmware::Uefi);
-        let recovery_esp = (uefi
+        let recovery_esp = (recovery
+            && uefi
             && inventory
                 .as_ref()
                 .is_some_and(|packages| packages.lines().any(|package| package == RECOVERY_KEY)))
-        .then(RecoveryEsp::find);
-        let firmware = if uefi {
+        .then(|| {
+            let owner = Command::new("pacman")
+                .args(["-Qqo", "/usr/lib/cachyos-recovery/cachyos-recovery.efi"])
+                .output()?;
+            if !owner.status.success() || owner.stdout != b"cachyos-recovery\n" {
+                return Err(io::Error::other(
+                    "cannot verify package ownership of the Recovery UKI",
+                )
+                .into());
+            }
+            RecoveryEsp::find()
+        });
+        let firmware = if os && uefi {
             firmware::options()
-                .unwrap_or_default()
+                .unwrap_or_else(|e| {
+                    warnings.push(format!("firmware scan incomplete: {e}"));
+                    Vec::new()
+                })
                 .into_iter()
                 .filter_map(|(_, option)| option)
                 .collect()
         } else {
             Vec::new()
         };
-        Self::plan(
+        let mut result = Self::plan(
             current,
             context,
             &boot,
@@ -129,13 +161,17 @@ impl Discovery {
             group,
             recovery_line,
             DiscoveryInputs {
+                os,
+                recovery,
                 esps,
-                inventory,
+                inventory: if recovery { inventory } else { None },
                 recovery_esp,
                 firmware,
                 require_bindings,
             },
-        )
+        )?;
+        result.warnings.extend(warnings);
+        Ok(result)
     }
 
     fn plan(
@@ -148,6 +184,8 @@ impl Discovery {
         inputs: DiscoveryInputs,
     ) -> Outcome<Self> {
         let DiscoveryInputs {
+            os,
+            recovery,
             mut esps,
             inventory,
             recovery_esp: installer_esp,
@@ -163,6 +201,7 @@ impl Discovery {
             .filter(|target| target.firmware() == Firmware::Uefi)
             .collect();
         let recovery_esp = match installer_esp {
+            _ if !recovery => None,
             Some(Ok(esp)) => {
                 if let Some(partition) = &esp.partition {
                     esps.entry(partition.to_ascii_lowercase())
@@ -201,7 +240,7 @@ impl Discovery {
                 None
             }
         };
-        if !uefi.is_empty() {
+        if os && !uefi.is_empty() {
             let scope = UefiDiscovery {
                 targets: &uefi,
                 boot,
@@ -234,6 +273,16 @@ impl Discovery {
                 removals: remove.into_iter().collect(),
             });
         }
+    }
+
+    fn optional_path(&mut self, root: &Path, path: &Path) -> Option<PathBuf> {
+        firmware::case_path(root, path).unwrap_or_else(|error| {
+            self.warnings.push(format!(
+                "cannot inspect {}: {error}",
+                root.join(path).display()
+            ));
+            None
+        })
     }
 
     fn firmware_entries(
@@ -271,13 +320,20 @@ impl Discovery {
                 }
                 continue;
             };
-            let Some(path) = firmware::case_path(root, &option.file)? else {
+            let Some(path) = self.optional_path(root, &option.file) else {
                 continue;
             };
             if loader == Some(path.as_path()) {
                 continue;
             }
-            let bytes = fs::read(&path)?;
+            let bytes = match fs::read(&path) {
+                Ok(bytes) => bytes,
+                Err(e) => {
+                    self.warnings
+                        .push(format!("cannot inspect {}: {e}", path.display()));
+                    continue;
+                }
+            };
             let Ok(image) = EfiImage::parse(&bytes) else {
                 continue;
             };
@@ -288,7 +344,14 @@ impl Discovery {
             if targets.is_empty() || limine_bootsmith::deployment::enrolled_digest(&bytes).is_ok() {
                 continue;
             }
-            let windows = lower == WINDOWS.to_ascii_lowercase() && windows_evidence(root, &image)?;
+            let windows = lower == WINDOWS.to_ascii_lowercase()
+                && windows_evidence(root, &image).unwrap_or_else(|error| {
+                    self.warnings.push(format!(
+                        "cannot verify Windows on {}: {error}",
+                        root.display()
+                    ));
+                    false
+                });
             if windows {
                 windows_firmware.insert(root);
             }
@@ -381,14 +444,29 @@ impl Discovery {
             if windows_firmware.contains(root) {
                 continue;
             }
-            let Some(path) = firmware::case_path(root, Path::new(WINDOWS))? else {
+            let Some(path) = self.optional_path(root, Path::new(WINDOWS)) else {
                 continue;
             };
-            let bytes = fs::read(&path)?;
+            let bytes = match fs::read(&path) {
+                Ok(bytes) => bytes,
+                Err(e) => {
+                    self.warnings
+                        .push(format!("cannot inspect {}: {e}", path.display()));
+                    continue;
+                }
+            };
             let Ok(image) = EfiImage::parse(&bytes) else {
                 continue;
             };
-            if is_recovery_image(&image) || !windows_evidence(root, &image)? {
+            if is_recovery_image(&image)
+                || !windows_evidence(root, &image).unwrap_or_else(|error| {
+                    self.warnings.push(format!(
+                        "cannot verify Windows on {}: {error}",
+                        root.display()
+                    ));
+                    false
+                })
+            {
                 continue;
             }
             let targets = applicable(uefi, &image);
@@ -1132,6 +1210,8 @@ mod tests {
                 &host_group,
                 None,
                 DiscoveryInputs {
+                    os: true,
+                    recovery: true,
                     esps: esps.clone(),
                     inventory: Some("linux\n".into()),
                     recovery_esp: None,
