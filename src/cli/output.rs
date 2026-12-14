@@ -222,9 +222,9 @@ pub(super) fn write_output(
             for note in result.notes {
                 let _ = writeln!(errors, "{}", terminal(&note));
             }
-            for warning in result.warnings {
+            for warning in &result.warnings {
                 let style = Style::new().fg_color(Some(AnsiColor::Yellow.into()));
-                let _ = writeln!(errors, "{style}warning{style:#}: {}", terminal(&warning));
+                let _ = writeln!(errors, "{style}warning{style:#}: {}", terminal(warning));
             }
             let code = if result.partial {
                 ExitCode::FAILURE
@@ -235,6 +235,7 @@ pub(super) fn write_output(
                 let mut value = json!({
                     "schema_version": 1,
                     "status": if result.partial { "partial" } else { "ok" },
+                    "warnings": result.warnings,
                     "result": result.data
                 });
                 if result.partial {

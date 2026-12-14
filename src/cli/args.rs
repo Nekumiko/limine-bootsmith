@@ -86,7 +86,7 @@ pub(super) enum Operation {
     /// Refresh or clear the artifact checksums written in the config.
     #[command(subcommand)]
     Checksums(Checksums),
-    /// Recalculate checksums for local files in the current config.
+    /// Refresh checksums and enrollment without rebuilding kernels.
     Refresh(Refresh),
     /// Set menu order, default, timeout, or module order.
     #[command(subcommand)]
@@ -112,7 +112,7 @@ pub(super) enum Operation {
         #[arg(long)]
         dry_run: bool,
     },
-    /// Build and update entries for the installed kernels.
+    /// Rebuild installed kernels and update the menu. Repair a missing managed loader or install on a clean standard ESP.
     Update {
         /// Check and report the selected inputs without building or writing.
         #[arg(long)]
@@ -123,13 +123,13 @@ pub(super) enum Operation {
         #[command(flatten)]
         default: DefaultFlags,
     },
-    /// Regenerate initramfs images for all kernels or one package base.
+    /// Rebuild one kernel or all installed kernels and publish their entries.
     Rebuild {
         pkgbase: Option<limine_bootsmith::arch::Pkgbase>,
         #[arg(long)]
         dry_run: bool,
     },
-    /// Build and publish a fresh Limine menu.
+    /// Back up the current menu to limine.conf.before-repair, replacing any previous backup there, then publish a fresh menu.
     Reset {
         #[arg(long, hide = true, conflicts_with = "dry_run")]
         apply: bool,
@@ -541,6 +541,49 @@ impl Operation {
             | Self::Cleanup { dry_run, .. } => *dry_run,
             _ => false,
         }
+    }
+}
+
+impl Cli {
+    pub fn validate_overrides(&self) -> Result<(), super::output::UsageError> {
+        use Operation::*;
+        let builds = matches!(
+            self.command,
+            Install { .. }
+                | Update { .. }
+                | Rebuild { .. }
+                | Reset { .. }
+                | Hook {
+                    phase: HookPhase::Rebuild | HookPhase::UpdateAll | HookPhase::Bootstrap
+                }
+        );
+        if !builds && (self.generator.is_some() || self.jobs.is_some()) {
+            return Err(super::output::UsageError(
+                "--generator and --jobs require a build command".into(),
+            ));
+        }
+        let binding = self.boot_config.is_some()
+            || self.boot_root.is_some()
+            || self.efi_loader.is_some()
+            || !self.boot_target.is_empty();
+        if !binding {
+            return Ok(());
+        }
+        let supported = match &self.command {
+            List(i) | Show { inspection: i, .. } => {
+                i.config.is_none() && (i.target.is_none() || self.boot_target.is_empty())
+            }
+            Check(c) => {
+                c.config.is_none()
+                    && (self.boot_target.is_empty() || (c.target.is_empty() && !c.syntax_only))
+            }
+            Hook { .. } | Refresh(_) | Cleanup { .. } => true,
+            _ => builds,
+        };
+        if !supported {
+            return Err(super::output::UsageError("unsupported or conflicting --boot-root, --boot-config, --efi-loader or --boot-target override for this command".into()));
+        }
+        Ok(())
     }
 }
 

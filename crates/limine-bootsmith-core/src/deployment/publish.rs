@@ -381,6 +381,7 @@ pub enum PublishStep {
     JournalCleared,
     InventorySynced,
     BeforeCleanup,
+    BeforeDeletion,
     CleanupSynced,
 }
 
@@ -408,6 +409,14 @@ impl PublishObserver for NoObserver {
 #[derive(Debug, Error)]
 #[non_exhaustive]
 pub enum PublishError {
+    #[error(
+        "could not delete {path}: {error}. Retry cleanup with the same deployment settings and output directory"
+    )]
+    DeferredDeletion {
+        path: PathBuf,
+        #[source]
+        error: io::Error,
+    },
     #[error(transparent)]
     Io(#[from] io::Error),
     #[error("{step:?} for {path}: {error}")]

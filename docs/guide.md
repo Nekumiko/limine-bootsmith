@@ -1,0 +1,287 @@
+# Bootsmith user guide
+
+[Getting started](../README.md) · [Arch hooks](../packaging/arch/README.md)
+
+## Inspect and edit a config
+
+On an installed system, run `limine-bootsmith check` or `limine-bootsmith list`.
+Bootsmith looks for its installation record, then direct firmware evidence,
+then the standard loader layout. It searches for a sibling menu first.
+Use `--boot-root` and `--efi-loader` for another mounted layout. Checking a
+menu writes no deployment state and requires no kernel generator. To check
+a separate file, specify its target explicitly.
+
+```sh
+limine-bootsmith check --config ./limine.conf --target UEFI/x86-64/x86-64
+limine-bootsmith list --config ./limine.conf --target UEFI/x86-64/x86-64
+limine-bootsmith show 'Arch Linux/linux' --config ./limine.conf --target UEFI/x86-64/x86-64
+```
+
+`check` expands macros and applies static rules for the selected boot target
+based on Limine 12.11.3. It checks URI syntax. Verifying file existence and
+checksums requires a deployment check, and verifying bootability requires a
+boot test. Repeat `--target` for a shared config or use `--syntax-only` for a
+target-independent check. In CI, `--warnings-as-errors` makes warnings fail the
+check. `--json` returns diagnostics with a schema version.
+
+Use the entry path printed by `list` with `show`. To edit a manual entry,
+use the same `--settings` file for both commands. The `edit` command rejects
+`--boot-config` and other boot path overrides. Replace `Rescue`
+with a manual entry from that menu.
+
+```sh
+limine-bootsmith --settings ./settings.toml list
+limine-bootsmith --settings ./settings.toml edit 'Rescue' --title 'Rescue Linux' --dry-run
+```
+
+## Install Limine
+
+On an x86-64 UEFI system with a GPT EFI System Partition (ESP) mounted at
+`/boot`, Bootsmith can deploy the EFI image from the installed Limine
+package and build a five-second menu from the installed kernels. Missing
+settings and empty TOML both select automatic defaults. Set `hook.cmdline`
+or supply `/etc/kernel/cmdline` for offline installs. A live install can
+derive arguments from a normal boot when the root device matches the mount.
+The first deployment selects a normal kernel entry and builds every installed
+kernel. Extra fallback initramfs images and UKI builds are opt-in.
+
+### Manual installation
+
+Install the [Bootsmith CLI](../README.md#getting-started), the Limine package
+and an initramfs generator (mkinitcpio, Booster or dracut). Have `efibootmgr`
+available if Bootsmith needs to create or activate a firmware entry. With
+Secure Boot enabled, prepare the [signing tools and keys](#secure-boot) first.
+You can manage this installation manually without the hooks package.
+
+For a new installation, run the following commands. The preview is optional.
+
+```sh
+sudo limine-bootsmith install --dry-run
+sudo limine-bootsmith install
+```
+
+The default loader is `/boot/EFI/limine/limine_x64.efi`, with
+`limine.conf` alongside it. Bootsmith writes `.limine-bootsmith.installed.toml`
+beside the loader so later updates can verify ownership and restore a missing
+loader. Plain install rejects an unowned loader, an unowned config, and
+directories containing another `.efi` file. To install alongside another Limine,
+set `loader` and `config` to a separate directory, such as `/boot/EFI/Bootsmith`.
+The CachyOS Recovery rollback callbacks require the default paths.
+
+### Switching from another Limine installation
+
+Keep an independent boot route available. Choose one of these paths.
+
+- **Manual replacement.** Preview with `sudo limine-bootsmith install --force --dry-run`.
+  To replace the verified loader and start a fresh menu, run
+  `sudo limine-bootsmith install --force`. This also resets an already managed menu.
+- **Automatic updates.** Follow the [pacman hook instructions](../packaging/arch/README.md).
+  The first hooks installation can replace a verified unowned loader at the
+  standard path and start a fresh menu. An existing Bootsmith installation
+  record protects the managed menu from a reset on reinstall.
+
+Replacing an enrolled loader requires an independent signed fallback with
+the same loader bytes and matching config. A free fallback location can
+receive a managed copy. An occupied shared fallback
+stays untouched. Check the firmware boot order before rebooting.
+
+The sibling menu shadows `/boot/limine.conf` for the primary loader. Legacy
+titles, defaults, themes, kernel files and `limine_history` stay with the
+original installation. Snapshot sync targeting the root menu will not update
+the sibling menu. Coordinated snapshot menu publication and re-enrollment
+are separate work. Subsequent updates preserve manual Bootsmith entries.
+Set `discover_os = false` or `discover_recovery = false` at the top of the
+settings file to skip the corresponding scan.
+
+### Firmware registration
+
+After publishing the loader and menu, Bootsmith reuses an active firmware entry
+already in `BootOrder` if it matches the ESP and loader path and has empty load
+options. Otherwise, Bootsmith uses `efibootmgr` to append a matching entry
+or create one at the end of the order. If registration is pending after
+publication, resolve the reported problem and rerun plain `install` with the
+same settings and destination. On an intact managed installation, this
+verifies the existing files and retries registration without rebuilding.
+Omit `--force` to preserve the menu.
+
+### Secure Boot
+
+Install `sbsigntools` for `sbsign` and `sbverify`. When Bootsmith detects
+Secure Boot on the target installation, it enrolls the config hash in the loader and
+signs the EFI image. It uses the standard sbctl key pair or the key and
+certificate in `[enrollment]`. Signature verification checks that certificate.
+Administrators must establish firmware trust separately. Bootsmith never
+provisions firmware keys. An enrolled installation keeps signing when the
+firmware policy is disabled or unreadable. UKI builds use the enrollment
+signer by default. Configure `[uki_signing]` to use a separate key pair.
+
+## Update an installation
+
+Bootsmith can discover the running loader on a direct UEFI boot with Limine
+12.11 or a later 12.x release. `BootCurrent` must point to the running Limine
+image on the FAT partition reported by Limine, and that ESP must be mounted at
+one path. When discovery fails, set `boot`, `loader`, `config`, `targets`, and
+`[esp].filesystem_uuid` explicitly. See the
+[settings example](../packaging/arch/settings.toml.example) for an explicit binding.
+Save settings to `/etc/limine-bootsmith/settings.toml` or pass `--settings FILE`.
+
+```sh
+limine-bootsmith update --dry-run
+```
+
+The preview reports selected inputs and planned builds without running the
+generators or writing the menu. Run `update` to rebuild installed kernels and
+merge their entries into the existing menu. It preserves manual entries,
+regenerates the section owned by `[entries]`, and refreshes stale file checksums.
+Set `kernel_order` or `group_order` under `[menu]` to put specific kernels or
+groups first.
+
+If the menu is missing, `update` builds a fresh one. It can restore a missing
+Bootsmith-owned loader and perform a first install on a clean standard ESP.
+With an existing menu, a build failure can leave the failed kernel's previous
+entries in place while successful builds publish. The command exits nonzero and
+reports `partial` with `--json` when publication completes with failures. A
+kernel build failure stops publication of a fresh menu or first install.
+
+For a partial build, check which previous entries Bootsmith retained and use
+the suggested `rebuild` command for each failed kernel. Retry commands include
+the original deployment overrides. If firmware registration is also pending,
+run the suggested `install` command after resolving the build errors. JSON
+output includes warnings, per-kernel retries in `result.failures` and, when
+applicable, `result.registration_retry`.
+
+```sh
+limine-bootsmith refresh
+limine-bootsmith refresh 'Arch Linux/linux' --dry-run
+limine-bootsmith rebuild linux
+limine-bootsmith reset --dry-run
+```
+
+- `refresh` updates file checksums and renews EFI enrollment if needed. Use
+  `--role wallpaper` or an entry selector to limit its scope.
+- `rebuild` regenerates all installed kernels when no package base is given.
+- `reset` replaces the menu with a fresh one. It saves the existing config, if
+  present, to the sibling `limine.conf.before-repair` file, replacing any earlier
+  copy at that path. Set `default_entry` in `[limine]` to select the new default.
+
+## Recovery
+
+If `update` finds an interrupted first installation, it finishes the pending
+file switch and continues with the currently installed kernels. For a failed
+hooks installation, use the [bootstrap retry](../packaging/arch/README.md#retry-a-failed-bootstrap).
+
+Use `maintenance recover` to finish a pending on-disk config and loader switch.
+Use `maintenance recover --restore-previous` if the pending switch has a usable
+previous pair. After recovering the files from an interrupted first install,
+rerun `install` to finish firmware registration.
+
+Replacement saves the previous files in a unique directory under
+`.limine-bootsmith-replacements` beside the loader. While a switch is pending,
+use the recovery commands above. For a completed switch, boot independent
+recovery media, mount the verified ESP, and use the saved `transaction.toml`
+to match each destination and original hash. Restore `old-primary.efi` and
+`old-primary.conf` together. If the sibling menu was absent, remove the new
+sibling to expose the old root menu. Restore the original installation and
+enrollment markers and undo newly created fallback files only after checking
+their recorded hashes. Keep referenced assets and backups until both boot
+paths have been tested.
+
+See the [Arch installation guide](../packaging/arch/README.md) for pacman hooks and
+CachyOS Recovery.
+
+## Cleanup
+
+`cleanup` rotates ESP backups under `.limine-bootsmith-backups` beside the
+config. If Bootsmith cannot delete an expired file because access is denied
+or the file is busy, an otherwise successful update or hook warns and exits
+successfully. Explicit `cleanup` reports the same failure with a nonzero exit
+code. Volume verification and durability failures remain errors.
+
+By default Bootsmith keeps the active generation and two previous generations. Pins, references from retained menus, or verification problems can
+keep additional backups. Use `retention.keep_previous` and
+`retention.pinned_backups` to control the history.
+
+To delete unused managed files, list every other menu that can reference the
+files in `retention.additional_configs` and bind any extra volumes they use.
+`--complete-inventory` asserts that this list and the volume bindings are
+complete. Bootsmith keeps files whose references or contents it cannot verify.
+
+```sh
+limine-bootsmith cleanup --dry-run --details --complete-inventory
+```
+
+After reviewing the preview, run `cleanup --complete-inventory` to apply it or
+set `retention.complete_inventory = true` to enable file cleanup on updates.
+
+## Try Bootsmith in a local directory
+
+```sh
+export LIMINE_BOOTSMITH_OUTPUT_DIR="$PWD/bootsmith-test"
+limine-bootsmith reset
+limine-bootsmith list
+limine-bootsmith update --dry-run
+```
+
+Bootsmith writes the menu and boot files under `$LIMINE_BOOTSMITH_OUTPUT_DIR/boot`
+and the build store under `$LIMINE_BOOTSMITH_OUTPUT_DIR/kernels`. Local output
+writes an unenrolled test menu, allows unsigned UKIs, and skips adding entries
+discovered from the host.
+Put any files referenced by `boot():` paths in the test `boot` directory.
+Create that subdirectory first if you want to run `reset --dry-run` before
+the first publication. `reset` runs the configured generator and its hooks as
+local processes with their usual system inputs. Unset the variable to return to
+the installed boot volume.
+
+## Configuration
+
+### Limine global options
+
+```toml
+[limine]
+timeout = 5
+wallpaper_style = "centered"
+wallpaper = "boot():/themes/background.png"
+term_font = "theme/cp437.bin"
+```
+
+Bootsmith applies these options on update, rebuild, reset, and Recovery.
+When a setting overrides a hand-written line, Bootsmith keeps the original
+in a comment and restores it when you remove the setting. Use quoted strings
+for Limine values such as `"no"` or `"0.25"`.
+
+A Limine URI such as `boot():/themes/background.png` references a file on the
+boot volume. A plain path asks Bootsmith to deploy and track a copy. Relative
+paths in settings start beside the settings file. Plain paths passed directly
+to `add` or `edit` start in the working directory. Wallpaper can also be an
+ordered array. The same file syntax works for `term_font`, `global_dtb`, and
+early initrds. Linux can reference an existing early initrd, while UKIs embed
+the bytes into the image.
+
+Bootsmith keeps copies in use by retained menus. If a managed source disappears,
+it can reuse a verified deployed copy. Without one, missing wallpaper or font
+produces a warning and missing required boot files stop publication.
+
+### Additional boot entries
+
+```toml
+[assets]
+rescue = "/usr/share/boot-images/rescue.efi"
+
+[entries.rescue]
+title = "Rescue utilities"
+efi = "asset:rescue"
+
+[kernels.linux-lts]
+cmdline.append = "loglevel=4"
+```
+
+Each `[entries.<id>]` supplies an EFI image or a Linux `kernel` with optional
+`initrds`. You can set `cmdline` and narrow the applicable `targets`. The usual
+update workflow renders these entries in declaration order. Use `[kernels]`
+to customize installed kernels Bootsmith builds. Use a scalar `cmdline` to
+replace a kernel command line or `cmdline.append` to extend it.
+
+For UEFI targets, updates inspect firmware boot entries on mounted ESPs for
+recognized loaders, including UKIs, shim, and GRUB. They also look for Windows
+Boot Manager on mounted ESPs. Bootsmith checks pacman's package inventory to
+discover CachyOS Recovery.

@@ -664,15 +664,17 @@ fn arch_hook_rejects_an_unmounted_esp_before_creating_a_lock_or_staging_builds()
         "loader = \"BOOTX64.EFI\"\n{}\n[esp]\nfilesystem_uuid = \"1234-ABCD\"\n\n[hook]\ngenerator = \"mkinitcpio\"\nproducer_store = {:?}\n",
         settings(boot), store
     )).unwrap();
-    let output = command(boot)
-        .args(["hook", "rebuild", "--json"])
-        .output()
-        .unwrap();
-    assert!(!output.status.success());
-    assert!(
-        String::from_utf8_lossy(&output.stderr).contains("1234-ABCD")
-            || String::from_utf8_lossy(&output.stdout).contains("1234-ABCD")
-    );
+    for phase in ["rebuild", "capture-removals"] {
+        let output = command(boot)
+            .args(["hook", phase, "--json"])
+            .output()
+            .unwrap();
+        assert!(!output.status.success());
+        assert!(
+            String::from_utf8_lossy(&output.stderr).contains("1234-ABCD")
+                || String::from_utf8_lossy(&output.stdout).contains("1234-ABCD")
+        );
+    }
     assert_eq!(
         fs::read_to_string(config).unwrap(),
         "# Stale file beneath the mountpoint\n"
@@ -897,7 +899,10 @@ fn inspection_selectors_colors_usage_and_preview_are_safe() {
             "{args:?} {}",
             String::from_utf8_lossy(&response.stderr)
         );
-        assert!(response.stdout.is_empty());
+        assert_eq!(
+            serde_json::from_slice::<serde_json::Value>(&response.stdout).unwrap()["error"]["code"],
+            "invalid_usage"
+        );
     }
     let result = command(boot)
         .args(["edit", "A", "--title", "B", "--dry-run", "--json"])
@@ -1348,4 +1353,264 @@ fn refresh_updates_hashes_without_applying_global_settings_or_replacing_files() 
     )));
     assert_eq!(fs::read(file).unwrap(), b"edited bytes");
     assert_eq!(fs::read(wallpaper).unwrap(), b"wallpaper bytes");
+}
+
+#[test]
+fn edit_rejects_unsupported_destinations_before_preview_or_apply() {
+    let dir = tempfile::tempdir().unwrap();
+    let boot = dir.path();
+    let original = boot.join("limine.conf");
+    let other = boot.join("other.conf");
+    let missing = boot.join("missing.conf");
+    let menu = "/Original\nprotocol: linux\npath: boot():/kernel\n";
+    for path in [&original, &other] {
+        fs::write(path, menu).unwrap();
+    }
+    for path in [&other, &missing] {
+        for preview in [true, false] {
+            let mut cmd = command(boot);
+            cmd.args([
+                "edit",
+                "Original",
+                "--title",
+                "Changed",
+                "--json",
+                "--boot-config",
+            ])
+            .arg(path);
+            if preview {
+                cmd.arg("--dry-run");
+            }
+            let out = cmd.output().unwrap();
+            assert_eq!(out.status.code(), Some(2));
+            assert_eq!(json(&out)["error"]["code"], "invalid_usage");
+            for path in [&original, &other] {
+                assert_eq!(fs::read_to_string(path).unwrap(), menu);
+            }
+            assert!(!missing.exists());
+            assert!(!boot.join(".limine-bootsmith.lock").exists());
+        }
+    }
+}
+
+#[test]
+fn inspection_respects_explicit_overrides_and_rejects_competing_targets() {
+    let dir = tempfile::tempdir().unwrap();
+    let boot = dir.path();
+    let other = boot.join("other.conf");
+    fs::write(
+        boot.join("limine.conf"),
+        "/Original\nprotocol: linux\npath: boot():/a\n",
+    )
+    .unwrap();
+    fs::write(&other, "/Other\nprotocol: linux\npath: boot():/b\n").unwrap();
+    let out = command(boot)
+        .arg("--boot-config")
+        .arg(&other)
+        .arg("list")
+        .output()
+        .unwrap();
+    let list = success(out);
+    assert!(list.contains("Other") && !list.contains("Original"));
+    let conflict = command(boot)
+        .args([
+            "list",
+            "--target",
+            TARGET,
+            "--boot-target",
+            TARGET,
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(conflict.status.code(), Some(2));
+    assert_eq!(json(&conflict)["error"]["code"], "invalid_usage");
+}
+
+#[test]
+fn json_usage_and_help_are_distinct() {
+    let run = |args: &[&str]| {
+        Command::new(env!("CARGO_BIN_EXE_limine-bootsmith"))
+            .args(args)
+            .output()
+            .unwrap()
+    };
+    let out = run(&["--json", "rebuild", "--bogus"]);
+    assert_eq!(out.status.code(), Some(2));
+    assert_eq!(json(&out)["error"]["code"], "invalid_usage");
+    for (name, phrase) in [
+        ("update", "missing managed loader"),
+        ("reset", "before-repair"),
+        ("rebuild", "one kernel"),
+        ("refresh", "without rebuilding"),
+    ] {
+        assert!(success(run(&[name, "--help"])).contains(phrase));
+    }
+    assert!(success(run(&["--version"])).contains(env!("CARGO_PKG_VERSION")));
+}
+
+#[test]
+fn mixed_builds_report_only_entries_preserved_in_the_published_menu() {
+    use std::os::unix::fs::PermissionsExt;
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+    let output = root.join("trial's output");
+    fs::write(root.join("settings.toml"), "[hook]\nmodules='modules'\ngenerator='booster'\ngroup='Trial'\ncmdline='rw'\nmachine='1234567890abcdef1234567890abcdef'\n").unwrap();
+    for (name, script) in [
+        (
+            "pacman",
+            r#"for file in "$ROOT"/modules/*/pkgbase; do printf 'linux %s\n' "$file"; done"#,
+        ),
+        (
+            "booster",
+            r#"case "$*" in *6.2*|*6.3*) test -f "$ROOT/fail" && exit 1;; esac
+for destination do :; done
+printf initramfs > "$destination""#,
+        ),
+    ] {
+        let path = root.join(name);
+        fs::write(&path, format!("#!/bin/sh\n{script}\n")).unwrap();
+        fs::set_permissions(path, fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    let add = |version: &str, base: &str| {
+        let dir = root.join("modules").join(version);
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join("pkgbase"), base).unwrap();
+        fs::write(dir.join("vmlinuz"), base).unwrap();
+    };
+    let run = || {
+        command(root)
+            .env("LIMINE_BOOTSMITH_OUTPUT_DIR", &output)
+            .env("ROOT", root)
+            .env("PATH", root)
+            .args(["update", "--json", "--generator", "booster", "--jobs", "1"])
+            .output()
+            .unwrap()
+    };
+    add("6.1", "linux");
+    add("6.2", "linux-lts");
+    success(run());
+    add("6.3", "linux-zen");
+    fs::write(root.join("fail"), "").unwrap();
+    let out = run();
+    let value = json(&out);
+    assert_eq!(out.status.code(), Some(1), "{value}");
+    assert_eq!(value["status"], "partial", "{value}");
+    assert_eq!(value["result"]["built"], 1);
+    let menu = fs::read_to_string(output.join("boot/limine.conf")).unwrap();
+    for (base, retained) in [("linux-lts", true), ("linux-zen", false)] {
+        let failure = value["result"]["failures"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|f| f["pkgbase"] == base)
+            .unwrap();
+        assert_eq!(failure["retained_entry"], retained);
+        assert_eq!(menu.contains(&format!("//{base}\n")), retained);
+        let retry = format!(
+            "LIMINE_BOOTSMITH_OUTPUT_DIR='{}/trial'\\''s output' limine-bootsmith --settings {}/settings.toml --generator booster --jobs 1 rebuild {base}",
+            root.display(),
+            root.display()
+        );
+        assert_eq!(failure["retry"], retry);
+        assert!(String::from_utf8_lossy(&out.stderr).contains(&retry));
+        assert!(
+            value["warnings"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|w| w.as_str().unwrap().contains(&retry))
+        );
+    }
+
+    // Replay the advertised command from another working directory.
+    fs::remove_file(root.join("fail")).unwrap();
+    std::os::unix::fs::symlink(
+        env!("CARGO_BIN_EXE_limine-bootsmith"),
+        root.join("limine-bootsmith"),
+    )
+    .unwrap();
+    let retry = value["result"]["failures"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|f| f["pkgbase"] == "linux-zen")
+        .unwrap()["retry"]
+        .as_str()
+        .unwrap();
+    success(
+        Command::new("/bin/sh")
+            .arg("-c")
+            .arg(retry)
+            .env("ROOT", root)
+            .env("PATH", root)
+            .env_remove("LIMINE_BOOTSMITH_OUTPUT_DIR")
+            .current_dir(&output)
+            .output()
+            .unwrap(),
+    );
+    assert!(
+        fs::read_to_string(output.join("boot/limine.conf"))
+            .unwrap()
+            .contains("//linux-zen\n")
+    );
+}
+
+#[test]
+fn update_warns_but_explicit_cleanup_fails_when_a_retired_file_cannot_be_deleted() {
+    use std::os::unix::fs::PermissionsExt;
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+    let output = root.join("output");
+    let retired = output.join("boot/.limine-bootsmith-backups/.staging-ABC123");
+    fs::create_dir_all(&retired).unwrap();
+    fs::write(output.join("boot/kernel"), "kernel").unwrap();
+    fs::write(
+        output.join("boot/limine.conf"),
+        "/Linux\nprotocol: linux\npath: boot():/kernel\n",
+    )
+    .unwrap();
+    fs::write(retired.join("limine.conf"), "# unused").unwrap();
+    fs::create_dir(root.join("modules")).unwrap();
+    fs::write(
+        root.join("settings.toml"),
+        "[hook]\nmodules='modules'\ngroup='Trial'\nmachine='1234567890abcdef1234567890abcdef'\n",
+    )
+    .unwrap();
+    let pacman = root.join("pacman");
+    fs::write(&pacman, "#!/bin/sh\nexit 0\n").unwrap();
+    fs::set_permissions(pacman, fs::Permissions::from_mode(0o755)).unwrap();
+    let run = |cmd: &str| {
+        command(root)
+            .env("LIMINE_BOOTSMITH_OUTPUT_DIR", &output)
+            .env("PATH", root)
+            .args([cmd, "--json"])
+            .output()
+            .unwrap()
+    };
+    fs::set_permissions(&retired, fs::Permissions::from_mode(0o555)).unwrap();
+    // Privileged test runners can bypass file permissions. The deployment
+    // observer test also injects the denial independently of host privileges.
+    if fs::write(retired.join("probe"), "").is_ok() {
+        return;
+    }
+    let update = run("update");
+    let cleanup = run("cleanup");
+    fs::set_permissions(&retired, fs::Permissions::from_mode(0o755)).unwrap();
+    assert_eq!(update.status.code(), Some(0), "{:?}", json(&update));
+    assert_eq!(json(&update)["status"], "ok");
+    assert!(
+        json(&update)["warnings"]
+            .to_string()
+            .contains("could not delete")
+    );
+    assert_eq!(cleanup.status.code(), Some(1));
+    assert!(
+        json(&cleanup)["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("could not delete")
+    );
+    success(run("cleanup"));
+    assert!(!retired.exists());
 }

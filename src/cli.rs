@@ -22,8 +22,8 @@ use std::process::ExitCode;
 use clap::Parser;
 use limine_bootsmith::{
     arch::{
-        HookCandidate, HookError, HookRequest, HookTargets, KernelInventory, Pkgbase, PreparedHook,
-        RebuildRequest, read_targets, record_removals, run_hook_with_build_inputs,
+        HookCandidate, HookError, HookRequest, HookResult, HookTargets, KernelInventory, Pkgbase,
+        PreparedHook, RebuildRequest, read_targets, record_removals, run_hook_with_build_inputs,
         validate_update_menu,
     },
     config::{
@@ -58,7 +58,34 @@ enum MenuSource {
 }
 
 pub(super) fn run() -> ExitCode {
-    let mut args = Cli::parse();
+    let mut args = match Cli::try_parse() {
+        Ok(args) => args,
+        Err(error)
+            if error.use_stderr()
+                && std::env::args_os()
+                    .skip(1)
+                    .take_while(|arg| arg != "--")
+                    .any(|arg| arg == "--json") =>
+        {
+            return write_output(
+                Err(output::UsageError(
+                    error
+                        .to_string()
+                        .trim()
+                        .trim_start_matches("error: ")
+                        .to_owned(),
+                )
+                .into()),
+                None,
+                true,
+                Color::Never,
+            );
+        }
+        Err(error) => error.exit(),
+    };
+    if let Err(error) = args.validate_overrides() {
+        return write_output(Err(error.into()), None, args.json, args.color);
+    }
     args.color =
         output::configure_color(args.color, matches!(args.command, Operation::Hook { .. }));
     let output_dir = std::env::var_os(OUTPUT_DIR_ENV);
@@ -66,7 +93,7 @@ pub(super) fn run() -> ExitCode {
     if let Operation::Check(check) = &args.command {
         return self::check::run(&args, check, output_dir);
     }
-    match Settings::load(args.settings.as_deref()) {
+    match load_settings(&args, output_dir, Settings::load) {
         Err(error) => write_output(Err(error), None, args.json, args.color),
         Ok(settings) => {
             if output_dir.is_none()
@@ -127,14 +154,49 @@ pub(super) fn run() -> ExitCode {
             }
             .or_else(|| settings.as_ref().map(|settings| settings.config.as_path()))
             .map(Path::to_owned);
-            let outcome = execute(&args.command, settings);
+            let outcome = execute(&args, settings);
             write_output(outcome, path.as_deref(), args.json, args.color)
         }
     }
 }
 
-fn execute(operation: &Operation, settings: Option<Settings>) -> Outcome<ResultOutput> {
-    match operation {
+fn load_settings(
+    args: &Cli,
+    output_dir: Option<&Path>,
+    load: impl FnOnce(Option<&Path>) -> Outcome<Option<Settings>>,
+) -> Outcome<Option<Settings>> {
+    let standalone = matches!(
+        &args.command,
+        Operation::List(i) | Operation::Show { inspection: i, resolve: false, .. }
+            if i.config.is_some() && i.target.is_some()
+    );
+    if standalone && args.settings.is_none() && output_dir.is_none() {
+        Ok(None)
+    } else {
+        load(args.settings.as_deref())
+    }
+}
+
+fn capture_removals(
+    settings: &Settings,
+    input: impl io::BufRead,
+    inventory: impl FnOnce(&Path) -> Result<KernelInventory, HookError>,
+) -> Outcome<ResultOutput> {
+    let lock = settings.lock()?;
+    let hook = settings.hook.as_ref().expect("hook defaults");
+    let machine = hook.machine()?;
+    let inventory = inventory(&hook.modules)?;
+    let queued = record_removals(&lock, machine, input, &inventory)?;
+    Ok(ResultOutput::new(
+        "Recorded kernel removal intent",
+        json!({
+            "queued": queued.into_iter().map(|base| base.to_string()).collect::<Vec<_>>(),
+        }),
+    ))
+}
+
+fn execute(args: &Cli, settings: Option<Settings>) -> Outcome<ResultOutput> {
+    match &args.command {
         Operation::List(inspection) => {
             let (path, target) = Settings::inspection(settings.as_ref(), inspection)?;
             inspect_list(&inspect_config(&path)?.semantic(target)?)
@@ -163,7 +225,7 @@ fn execute(operation: &Operation, settings: Option<Settings>) -> Outcome<ResultO
                 resolver.as_ref(),
             )
         }
-        _ => mutate(operation, require_settings(settings)?),
+        _ => mutate(args, require_settings(settings)?),
     }
 }
 
@@ -172,7 +234,8 @@ fn require_settings<T>(settings: Option<T>) -> Outcome<T> {
         .ok_or_else(|| io::Error::other("supply a TOML settings file with --settings FILE").into())
 }
 
-fn mutate(operation: &Operation, mut settings: Settings) -> Outcome<ResultOutput> {
+fn mutate(args: &Cli, mut settings: Settings) -> Outcome<ResultOutput> {
+    let operation = &args.command;
     let dry_run = operation.dry_run();
     if let Operation::Maintenance(Maintenance::Recover { restore_previous }) = operation {
         if settings.pending_installation && !restore_previous {
@@ -200,6 +263,14 @@ fn mutate(operation: &Operation, mut settings: Settings) -> Outcome<ResultOutput
             None => lock.recover_enrollment(action, &mut NoObserver)?,
         };
         return publication_output(report, None, None);
+    }
+    if matches!(
+        operation,
+        Operation::Hook {
+            phase: HookPhase::CaptureRemovals
+        }
+    ) {
+        return capture_removals(&settings, io::stdin().lock(), KernelInventory::pacman);
     }
     let installation = settings.initial_installation;
     let bootstrap = matches!(
@@ -244,23 +315,46 @@ fn mutate(operation: &Operation, mut settings: Settings) -> Outcome<ResultOutput
             &mut NoObserver,
         )?;
         if report.is_some() {
-            settings.finish_initial_installation(&lock)?;
-        }
-        if report.is_some() && !bootstrap {
-            let mut output = publication_output(report, None, None)?;
-            if let Err(e) = settings.register_installation() {
-                output.partial = true;
-                output.warnings.push(format!(
-                    "retry firmware registration with limine-bootsmith install: {e}"
-                ));
-            }
-            return Ok(output);
+            settings
+                .finish_initial_installation(&lock)
+                .map_err(|error| registration_pending(args, error))?;
         }
         (Some(lock), report)
     } else {
         (None, None)
     };
-    let settings = &settings;
+    let recovered = recovered_installation.is_some();
+    let result = publish_request(
+        args,
+        &settings,
+        install_lock,
+        recovered_installation,
+        register,
+    );
+    if recovered {
+        result.map_err(|error| registration_pending(args, error))
+    } else {
+        result
+    }
+}
+
+fn publish_request(
+    args: &Cli,
+    settings: &Settings,
+    install_lock: Option<LockedConfig>,
+    recovered_installation: Option<PublishReport>,
+    register: bool,
+) -> Outcome<ResultOutput> {
+    let operation = &args.command;
+    let dry_run = operation.dry_run();
+    let phase = publication_phase(operation, recovered_installation.is_some());
+    if recovered_installation.is_some() && phase.is_none() {
+        let mut output = publication_output(recovered_installation, None, None)?;
+        if let Err(error) = settings.register_installation() {
+            report_pending_registration(&mut output, args, &error.to_string());
+        }
+        return Ok(output);
+    }
     let refresh = matches!(
         operation,
         Operation::Refresh(_) | Operation::Checksums(Checksums::Refresh { .. })
@@ -309,7 +403,7 @@ fn mutate(operation: &Operation, mut settings: Settings) -> Outcome<ResultOutput
         _ if settings.replacement.is_some() => MenuSource::Reset,
         Operation::Update { .. } | Operation::Install { .. } => MenuSource::CreateIfMissing,
         Operation::Reset { .. } => MenuSource::Reset,
-        Operation::Hook { .. } if installation || settings.owned_installation => {
+        Operation::Hook { .. } if settings.initial_installation || settings.owned_installation => {
             MenuSource::CreateIfMissing
         }
         _ => MenuSource::Existing,
@@ -385,24 +479,18 @@ fn mutate(operation: &Operation, mut settings: Settings) -> Outcome<ResultOutput
     };
     let mut mode = publication_mode(settings, install_source.as_deref(), runner);
     let min_free = settings.minimum_free()?;
-    let phase = match operation {
-        Operation::Hook { phase } => Some(*phase),
-        Operation::Install { .. }
-        | Operation::Update { .. }
-        | Operation::Rebuild { .. }
-        | Operation::Reset { .. } => Some(HookPhase::UpdateAll),
-        _ => None,
-    };
     if let Some(phase) = phase {
-        let mut output = execute_hook(
+        return execute_hook(
             lock.as_ref().expect("hook always uses the writer lock"),
             settings,
             HookInvocation {
+                args,
                 phase,
                 default,
                 package,
                 source,
-                installation,
+                installation: settings.initial_installation,
+                register,
             },
             ManifestPublication {
                 context,
@@ -410,17 +498,7 @@ fn mutate(operation: &Operation, mut settings: Settings) -> Outcome<ResultOutput
                 minimum_free_bytes: min_free,
             },
             recovered_installation,
-        )?;
-        if register
-            && !output.partial
-            && let Err(error) = settings.register_installation()
-        {
-            output.warnings.push(format!(
-                "ESP files are ready, but firmware registration could not be confirmed: {error}"
-            ));
-            output.partial = true;
-        }
-        return Ok(output);
+        );
     }
     let (document, recovery) = match &lock {
         Some(lock) if refresh => {
@@ -948,7 +1026,7 @@ fn preview_update(
     }
     let request = update_build_request(&inventory, package);
     let will_build = inventory.kernels().any(|kernel| request.selects(kernel));
-    let mut options = settings.hook_options(hook.machine()?, None)?;
+    let mut options = settings.hook_options(hook.machine()?, None, will_build)?;
     settings.select_generator(&mut options, will_build)?;
     if will_build {
         options.validate_build_scope(deployment.context.scope)?;
@@ -1336,17 +1414,116 @@ fn retention_warnings(report: &PruneReport) -> impl Iterator<Item = String> {
     reasons.into_iter().map(str::to_owned)
 }
 
+// Rebuild and install retries must keep the original destination. Never
+// replay destructive flags such as install --force or update adoption.
+fn retry_command(args: &Cli, kernel: Option<&Pkgbase>) -> String {
+    fn quote(value: &str) -> Option<String> {
+        if value.chars().any(char::is_control) {
+            return None;
+        }
+        if !value.is_empty()
+            && value
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b"/._-+@".contains(&b))
+        {
+            return Some(value.to_owned());
+        }
+        Some(format!("'{}'", value.replace('\'', "'\\''")))
+    }
+    fn path(value: &Path) -> Option<String> {
+        quote(std::path::absolute(value).ok()?.to_str()?)
+    }
+
+    let action = kernel.map_or_else(|| "install".to_owned(), |base| format!("rebuild {base}"));
+    let render = || -> Option<String> {
+        let mut words = Vec::new();
+        if let Some(dir) = std::env::var_os(OUTPUT_DIR_ENV) {
+            words.push(format!("{OUTPUT_DIR_ENV}={}", path(Path::new(&dir))?));
+        }
+        words.push("limine-bootsmith".into());
+        for (flag, value) in [
+            ("--settings", &args.settings),
+            ("--boot-root", &args.boot_root),
+            ("--boot-config", &args.boot_config),
+            ("--efi-loader", &args.efi_loader),
+        ] {
+            if let Some(value) = value {
+                words.push(format!("{flag} {}", path(value)?));
+            }
+        }
+        for target in &args.boot_target {
+            words.push(format!("--boot-target {target}"));
+        }
+        if kernel.is_some() {
+            if let Some(generator) = &args.generator {
+                words.push(format!("--generator {}", quote(generator)?));
+            }
+            if let Some(jobs) = args.jobs {
+                words.push(format!("--jobs {jobs}"));
+            }
+        }
+        words.push(action.clone());
+        Some(words.join(" "))
+    };
+    render().unwrap_or_else(|| {
+        format!(
+            "the {action} command with the original settings, paths, overrides and output directory"
+        )
+    })
+}
+
+#[derive(Debug, thiserror::Error)]
+#[error(
+    "{source}. Installation recovered but firmware registration is pending. After resolving the error, run {retry}"
+)]
+struct PendingRegistration {
+    source: Box<dyn Error>,
+    retry: String,
+}
+
+fn registration_pending(args: &Cli, source: Box<dyn Error>) -> Box<dyn Error> {
+    Box::new(PendingRegistration {
+        source,
+        retry: retry_command(args, None),
+    })
+}
+
+fn report_pending_registration(output: &mut ResultOutput, args: &Cli, reason: &str) {
+    output.partial = true;
+    let retry = retry_command(args, None);
+    output.warnings.push(format!(
+        "Firmware registration is pending. {reason}. After resolving the issue, run {retry}"
+    ));
+    output.data["registration_retry"] = json!(retry);
+}
+
 struct HookInvocation<'a> {
+    args: &'a Cli,
     phase: HookPhase,
     default: DefaultPolicy,
     package: Option<&'a Pkgbase>,
     source: MenuSource,
     installation: bool,
+    register: bool,
+}
+
+// Finishing an interrupted install satisfies install, but updates and hooks
+// still have to reconcile the current package inventory.
+fn publication_phase(operation: &Operation, installed: bool) -> Option<HookPhase> {
+    match operation {
+        Operation::Install { .. } if installed => None,
+        Operation::Hook { phase } => Some(*phase),
+        Operation::Install { .. }
+        | Operation::Update { .. }
+        | Operation::Rebuild { .. }
+        | Operation::Reset { .. } => Some(HookPhase::UpdateAll),
+        _ => None,
+    }
 }
 
 fn hook_targets(
     phase: HookPhase,
-    installation: bool,
+    rebuild_all: bool,
     inventory: &KernelInventory,
     package: Option<&Pkgbase>,
     input: impl io::BufRead,
@@ -1362,7 +1539,7 @@ fn hook_targets(
             unavailable: BTreeSet::new(),
         },
     };
-    if installation {
+    if rebuild_all {
         targets.request = RebuildRequest::All;
     }
     Ok(targets)
@@ -1376,11 +1553,13 @@ fn execute_hook(
     recovered_installation: Option<PublishReport>,
 ) -> Outcome<ResultOutput> {
     let HookInvocation {
+        args,
         phase,
         default,
         package,
         source,
         installation,
+        register,
     } = invocation;
     if matches!(deployment.mode, PublicationMode::Plain) {
         lock.check_plain_mode(deployment.context)?;
@@ -1398,15 +1577,6 @@ fn execute_hook(
     }
     let machine = hook.machine()?;
     check_package(&inventory, package)?;
-    if matches!(phase, HookPhase::CaptureRemovals) {
-        let queued = record_removals(lock, machine, io::stdin().lock(), &inventory)?;
-        return Ok(ResultOutput::new(
-            "Recorded kernel removal intent",
-            json!({
-                "queued": queued.into_iter().map(|base| base.to_string()).collect::<Vec<_>>(),
-            }),
-        ));
-    }
     let rebuild_all = installation
         || (settings.owned_installation
             && source == MenuSource::CreateIfMissing
@@ -1458,13 +1628,11 @@ fn execute_hook(
     };
     let current =
         entries::replace_with_default(current, &body, deployment.context.scope, &default, false)?;
-    let mut options = settings.hook_options(machine, Some(lock))?;
-    settings.select_generator(
-        &mut options,
-        inventory
-            .kernels()
-            .any(|kernel| targets.request.selects(kernel)),
-    )?;
+    let will_build = inventory
+        .kernels()
+        .any(|kernel| targets.request.selects(kernel));
+    let mut options = settings.hook_options(machine, Some(lock), will_build)?;
+    settings.select_generator(&mut options, will_build)?;
     options.menu_update.default_entry = default;
     let warnings = discover_hook_entries(
         settings,
@@ -1516,7 +1684,8 @@ fn execute_hook(
         }
     })?;
     let mut result = result;
-    if result.failures.is_empty()
+    if will_build
+        && result.failures.is_empty()
         && !settings.local_output
         && !settings.is_recovery()
         && let Some(line) = &options.command_line
@@ -1532,28 +1701,55 @@ fn execute_hook(
             .warnings
             .push(format!("could not save kernel command line: {error}"));
     }
+    result.warnings.extend(warnings);
+    result.recovery = recovered_installation.or(recovered).or(result.recovery);
+    finish_hook(
+        args,
+        result,
+        register.then_some(|| settings.register_installation()),
+    )
+}
+
+fn finish_hook(
+    args: &Cli,
+    result: HookResult,
+    register: Option<impl FnOnce() -> Outcome<()>>,
+) -> Outcome<ResultOutput> {
+    let complete = result.failures.is_empty()
+        && result.unavailable.is_empty()
+        && result.cleanup_failures.is_empty();
     let retention_warnings = result
         .publication
         .retention
         .iter()
         .flat_map(retention_warnings)
         .collect::<Vec<_>>();
-    let mut output = publication_output(
-        Some(result.publication),
-        None,
-        recovered_installation.or(recovered).or(result.recovery),
-    )?;
+    let mut output = publication_output(Some(result.publication), None, result.recovery)?;
     output.warnings.extend(retention_warnings);
     output.warnings.extend(result.warnings);
     output.data["built"] = json!(result.built);
     if result.built > 0 {
         output.human = format!("Built {} kernel images\n{}", result.built, output.human);
     }
-    output.warnings.extend(warnings);
     include_menu_changes(&mut output, &result.summary);
-    output.data["failures"] = json!(result.failures.iter().map(|failure| json!({
-        "pkgbase": failure.pkgbase.to_string(), "version": failure.version, "message": failure.error.to_string(),
-    })).collect::<Vec<_>>());
+    let mut failures = Vec::new();
+    for failure in result.failures {
+        let retry = retry_command(args, Some(&failure.pkgbase));
+        let retained = if failure.retained_entry {
+            "Kept a previous managed entry."
+        } else {
+            "No previous managed entry confirmed."
+        };
+        output.warnings.push(format!(
+            "{} ({}): {}. {retained} Retry with {retry}",
+            failure.pkgbase, failure.version, failure.error
+        ));
+        failures.push(json!({
+            "pkgbase": failure.pkgbase.to_string(), "version": failure.version, "message": failure.error.to_string(),
+            "retained_entry": failure.retained_entry, "retry":retry,
+        }));
+    }
+    output.data["failures"] = serde_json::Value::Array(failures);
     output.data["unavailable"] = json!(result.unavailable);
     output.data["cleanup_failures"] = json!(
         result
@@ -1564,22 +1760,21 @@ fn execute_hook(
             }))
             .collect::<Vec<_>>()
     );
-    output.partial = !result.failures.is_empty()
-        || !result.unavailable.is_empty()
-        || !result.cleanup_failures.is_empty();
+    output.partial = !complete;
     output
         .warnings
         .extend(result.cleanup_failures.iter().map(ToString::to_string));
-    for failure in result.failures {
-        output.warnings.push(format!(
-            "{} ({}): {}",
-            failure.pkgbase, failure.version, failure.error
-        ));
-    }
     for unavailable in result.unavailable {
         output.warnings.push(format!(
             "kernel directory {unavailable} is absent from the installed inventory"
         ));
+    }
+    if let Some(register) = register {
+        if !complete {
+            report_pending_registration(&mut output, args, "The update is incomplete");
+        } else if let Err(error) = register() {
+            report_pending_registration(&mut output, args, &error.to_string());
+        }
     }
     Ok(output)
 }
@@ -1592,6 +1787,227 @@ fn update_config_error(error: impl std::fmt::Display) -> Box<dyn Error> {
 mod tests {
     use super::*;
     use limine_bootsmith::arch::InstalledKernel;
+
+    #[test]
+    fn standalone_inspection_is_independent_of_implicit_build_settings() {
+        for command in ["list", "show"] {
+            let mut argv = vec![
+                "bootsmith",
+                command,
+                "--config",
+                "other.conf",
+                "--target",
+                "UEFI/x86-64/x86-64",
+            ];
+            if command == "show" {
+                argv.push("Linux");
+            }
+            let broken = |_: Option<&Path>| -> Outcome<Option<Settings>> {
+                Err(io::Error::other("broken UKI settings").into())
+            };
+            let args = Cli::try_parse_from(&argv).unwrap();
+            assert!(load_settings(&args, None, broken).unwrap().is_none());
+            argv.extend(["--settings", "explicit.toml"]);
+            let args = Cli::try_parse_from(&argv).unwrap();
+            assert!(load_settings(&args, None, broken).is_err());
+        }
+    }
+
+    #[test]
+    fn capture_only_reads_the_inventory_and_queue_on_a_bound_volume() {
+        let temp = tempfile::tempdir().unwrap();
+        let boot = temp.path();
+        let mut settings: Settings = toml::from_str(
+            "[enrollment]\nkey='absent.key'\ncertificate='absent.pem'\n[hook]\nmachine='0123456789abcdef0123456789abcdef'\ncmdline='invalid\\nline'\n"
+        ).unwrap();
+        settings.boot = boot.into();
+        settings.config = boot.join("limine.conf");
+        settings.owned_installation = true;
+        assert!(
+            settings
+                .enrollment
+                .as_ref()
+                .unwrap()
+                .check_inputs()
+                .is_err()
+        );
+        let inventory = |_: &Path| {
+            KernelInventory::new([InstalledKernel::new(
+                "6.2",
+                "linux-lts".parse().unwrap(),
+                "/modules/6.2".into(),
+            )
+            .unwrap()])
+        };
+        let out = capture_removals(
+            &settings,
+            b"usr/lib/modules/6.2/vmlinuz\n".as_slice(),
+            inventory,
+        )
+        .unwrap();
+        assert_eq!(out.data["queued"], json!(["linux-lts"]));
+        assert!(
+            settings
+                .lock()
+                .unwrap()
+                .read_state("removals-0123456789abcdef0123456789abcdef")
+                .unwrap()
+                .is_some()
+        );
+        assert!(!settings.config.exists());
+    }
+
+    #[test]
+    fn recovery_finishes_install_but_update_selects_new_kernels() {
+        let inventory = KernelInventory::new([
+            InstalledKernel::new("6.1", "linux".parse().unwrap(), "/modules/6.1".into()).unwrap(),
+            InstalledKernel::new("6.2", "linux-lts".parse().unwrap(), "/modules/6.2".into())
+                .unwrap(),
+        ])
+        .unwrap();
+        let install = Cli::try_parse_from(["bootsmith", "install"]).unwrap();
+        assert!(publication_phase(&install.command, true).is_none());
+        assert!(publication_phase(&install.command, false).is_some());
+        for command in [
+            vec!["bootsmith", "update"],
+            vec!["bootsmith", "hook", "bootstrap"],
+        ] {
+            let args = Cli::try_parse_from(command).unwrap();
+            let phase = publication_phase(&args.command, true).unwrap();
+            let targets = hook_targets(phase, false, &inventory, None, io::empty()).unwrap();
+            assert_eq!(
+                inventory
+                    .kernels()
+                    .filter(|k| targets.request.selects(k))
+                    .count(),
+                2
+            );
+        }
+    }
+
+    #[test]
+    fn registration_preserves_advice_and_reports_failure_after_publication() {
+        let args = Cli::try_parse_from(["bootsmith", "update"]).unwrap();
+        let result = || HookResult {
+            built: 1,
+            warnings: vec!["could not delete an expired backup".into()],
+            failures: vec![],
+            unavailable: Default::default(),
+            summary: Default::default(),
+            publication: PublishReport::default(),
+            recovery: None,
+            retained_removals: Default::default(),
+            cleanup_failures: vec![],
+        };
+        let mut called = false;
+        let output = finish_hook(
+            &args,
+            result(),
+            Some(|| {
+                called = true;
+                Ok(())
+            }),
+        )
+        .unwrap();
+        assert!(called && !output.partial);
+        let output = finish_hook(
+            &args,
+            result(),
+            Some(|| Err(io::Error::other("NVRAM unavailable").into())),
+        )
+        .unwrap();
+        assert!(output.partial);
+        assert!(output.warnings[1].contains("limine-bootsmith install"));
+        let args = Cli::try_parse_from([
+            "bootsmith",
+            "--settings",
+            "/other/host.toml",
+            "update",
+            "--boot-root",
+            "/other/boot",
+            "--boot-config",
+            "/other/boot/limine.conf",
+            "--efi-loader",
+            "/other/boot/loader.efi",
+            "--boot-target",
+            "UEFI/x86-64/x86-64",
+            "--generator",
+            "booster",
+        ])
+        .unwrap();
+        let mut recovered = result();
+        recovered.recovery = Some(PublishReport::default());
+        recovered
+            .failures
+            .push(limine_bootsmith::arch::KernelFailure {
+                pkgbase: "linux".parse().unwrap(),
+                version: "6.2".into(),
+                retained_entry: true,
+                error: HookError::DuplicatePkgbase,
+            });
+        let output = finish_hook(
+            &args,
+            recovered,
+            Some(|| panic!("incomplete update must defer registration")),
+        )
+        .unwrap();
+        let prefix = "limine-bootsmith --settings /other/host.toml --boot-root /other/boot --boot-config /other/boot/limine.conf --efi-loader /other/boot/loader.efi --boot-target UEFI/x86-64/x86-64";
+        let install = format!("{prefix} install");
+        assert!(output.partial);
+        assert_eq!(output.data["registration_retry"], install);
+        assert_eq!(
+            output.data["failures"][0]["retry"],
+            format!("{prefix} --generator booster rebuild linux")
+        );
+        assert!(
+            output
+                .warnings
+                .iter()
+                .any(|w| w.contains("registration is pending") && w.contains(&install))
+        );
+        let fatal = registration_pending(&args, Box::new(PublishError::StaleConfig));
+        assert!(fatal.to_string().contains(&install));
+        assert!(fatal.source().unwrap().is::<PublishError>());
+
+        let mut unsafe_result = result();
+        unsafe_result
+            .cleanup_failures
+            .push(limine_bootsmith::arch::HookCleanupFailure::Retention(
+                PublishError::StaleConfig,
+            ));
+        let output = finish_hook(
+            &args,
+            unsafe_result,
+            Some(|| panic!("stale publication must not register")),
+        )
+        .unwrap();
+        assert!(output.partial);
+    }
+
+    #[test]
+    fn menu_hook_only_selects_build_inputs_when_restoring_a_missing_menu() {
+        let inventory = KernelInventory::new([InstalledKernel::new(
+            "6.1",
+            "linux".parse().unwrap(),
+            "/modules/6.1".into(),
+        )
+        .unwrap()])
+        .unwrap();
+        for rebuild_all in [false, true] {
+            let targets = hook_targets(
+                HookPhase::UpdateMenu,
+                rebuild_all,
+                &inventory,
+                None,
+                io::empty(),
+            )
+            .unwrap();
+            assert_eq!(
+                inventory.kernels().any(|k| targets.request.selects(k)),
+                rebuild_all
+            );
+        }
+    }
 
     #[test]
     fn owned_bootstrap_rebuilds_every_kernel_without_first_install_mode() {

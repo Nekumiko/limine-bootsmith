@@ -268,8 +268,7 @@ impl Settings {
             .or(self.loader.as_deref())
     }
 
-    /// Resolve a disk menu without opening the writer lock or preparing build inputs.
-    pub fn read_binding(mut self, args: &Cli, infer: bool) -> Outcome<Self> {
+    fn apply_overrides(&mut self, args: &Cli) -> Outcome<()> {
         if let Some(root) = &args.boot_root {
             self.boot = std::path::absolute(root)?;
         }
@@ -286,7 +285,14 @@ impl Settings {
         }
         if !args.boot_target.is_empty() {
             self.targets = args.boot_target.iter().map(ToString::to_string).collect();
+            self.primary_target = None;
         }
+        Ok(())
+    }
+
+    /// Resolve a disk menu without opening the writer lock or preparing build inputs.
+    pub fn read_binding(mut self, args: &Cli, infer: bool) -> Outcome<Self> {
+        self.apply_overrides(args)?;
         if !self.config.as_os_str().is_empty()
             && (!infer
                 || !self.targets.is_empty()
@@ -402,23 +408,7 @@ impl Settings {
 
     pub fn for_bound_command(settings: Option<Self>, args: &Cli) -> Outcome<Self> {
         let mut settings = settings.unwrap_or_default();
-        if let Some(boot) = &args.boot_root {
-            settings.boot = std::path::absolute(boot)?;
-        }
-        if let Some(config) = &args.boot_config {
-            settings.config = std::path::absolute(config)?;
-        }
-        if !args.boot_target.is_empty() {
-            settings.targets = args.boot_target.iter().map(ToString::to_string).collect();
-        }
-        if let Some(loader) = &args.efi_loader {
-            let loader = std::path::absolute(loader)?;
-            if let Some(enrollment) = &mut settings.enrollment {
-                enrollment.binary = loader;
-            } else {
-                settings.loader = Some(loader);
-            }
-        }
+        settings.apply_overrides(args)?;
         let automatic = matches!(
             args.command,
             Operation::Hook { .. }
@@ -470,6 +460,15 @@ impl Settings {
                 firmware::detect
             };
             settings.complete_binding(detect)?;
+        }
+        if matches!(
+            args.command,
+            Operation::Hook {
+                phase: HookPhase::CaptureRemovals
+            }
+        ) {
+            settings.hook.get_or_insert_with(HookSettings::default);
+            return Ok(settings);
         }
         settings.apply_firmware_policy();
         settings.complete_enrollment()?;
@@ -1015,12 +1014,12 @@ impl Settings {
     pub fn finish_initial_installation(&mut self, lock: &LockedConfig) -> Outcome<()> {
         self.bind_installed_loader(lock)?;
         self.initial_installation = false;
+        self.pending_installation = false;
         self.owned_installation = true;
         Ok(())
     }
 
     fn complete_hook(mut self, args: &Cli) -> Outcome<Self> {
-        const SYSTEM_CMDLINE: &str = "/etc/kernel/cmdline";
         let hook = self.hook.get_or_insert_with(HookSettings::default);
         hook.reuse_matching_entries = matches!(
             args.command,
@@ -1039,33 +1038,6 @@ impl Settings {
         }
         if hook.group.is_empty() {
             hook.group = os_name().unwrap_or_else(|| "Arch Linux".into());
-        }
-        let uki_cmdline = hook.uki.as_ref().and_then(|uki| {
-            if uki.system_cmdline {
-                Some(Path::new(SYSTEM_CMDLINE))
-            } else {
-                uki.cmdline_file.as_deref()
-            }
-        });
-        if self.recovery.is_some()
-            && let Some(path) = uki_cmdline
-        {
-            verify_snapshot_file(path)?;
-        }
-        if hook.cmdline.is_none() && uki_cmdline.is_none() {
-            let path = Path::new(SYSTEM_CMDLINE);
-            let line = if self.recovery.is_some() {
-                verify_snapshot_file(path).and_then(|()| fs::read_to_string(path))
-            } else {
-                fs::read_to_string(path)
-            };
-            match line {
-                Ok(line) => {
-                    hook.cmdline = Some(line.trim_end_matches(['\r', '\n']).into());
-                }
-                Err(error) if error.kind() == io::ErrorKind::NotFound => {}
-                Err(error) => return Err(error.into()),
-            }
         }
         hook.validate()?;
         self.retention.get_or_insert_with(RetentionPolicy::default);
@@ -1497,6 +1469,17 @@ impl Settings {
         &self,
         machine: MachineId,
         lock: Option<&LockedConfig>,
+        will_build: bool,
+    ) -> Outcome<HookOptions> {
+        self.hook_options_with_source(machine, lock, will_build, Path::new("/etc/kernel/cmdline"))
+    }
+
+    fn hook_options_with_source(
+        &self,
+        machine: MachineId,
+        lock: Option<&LockedConfig>,
+        will_build: bool,
+        path: &Path,
     ) -> Outcome<HookOptions> {
         let hook = self.hook.as_ref().expect("hook defaults");
         let mut options = hook.options(machine)?;
@@ -1560,6 +1543,10 @@ impl Settings {
             .menu_update
             .group_order
             .clone_from(&self.menu.group_order);
+        if !will_build {
+            return Ok(options);
+        }
+        hook.prepare_build(&mut options, self.recovery.is_some(), path)?;
         if self.recovery.is_some()
             && options.command_line.is_none()
             && matches!(options.output, KernelOutput::Linux)
@@ -2136,13 +2123,13 @@ impl HookSettings {
         Ok(machine.trim().parse()?)
     }
 
-    pub fn options(&self, machine: MachineId) -> Outcome<HookOptions> {
-        let mut options =
-            HookOptions::new(ManagedGroup::new(machine, EntryTitle::new(&self.group)?)?);
+    fn prepare_build(&self, options: &mut HookOptions, recovery: bool, path: &Path) -> Outcome<()> {
+        let system_line = self.system_line(recovery, path)?;
         options.jobs = self.jobs;
         options.command_line = self
             .cmdline
             .as_ref()
+            .or(system_line.as_ref())
             .map(|value| value.parse())
             .transpose()?;
         if self.fallback && !self.fallback_kernels.is_empty() {
@@ -2186,6 +2173,40 @@ impl HookSettings {
                 ukify_config: uki.ukify_config.clone(),
             });
         }
+        Ok(())
+    }
+
+    fn system_line(&self, recovery: bool, path: &Path) -> Outcome<Option<String>> {
+        let uki_cmdline = self.uki.as_ref().and_then(|uki| {
+            if uki.system_cmdline {
+                Some(path)
+            } else {
+                uki.cmdline_file.as_deref()
+            }
+        });
+        if recovery && let Some(path) = uki_cmdline {
+            verify_snapshot_file(path)?;
+        }
+        if self.cmdline.is_none() && uki_cmdline.is_none() {
+            let line = if recovery {
+                verify_snapshot_file(path).and_then(|()| fs::read_to_string(path))
+            } else {
+                fs::read_to_string(path)
+            };
+            match line {
+                Ok(line) => {
+                    return Ok(Some(line.trim_end_matches(['\r', '\n']).to_owned()));
+                }
+                Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+                Err(error) => return Err(error.into()),
+            }
+        }
+        Ok(None)
+    }
+
+    fn options(&self, machine: MachineId) -> Outcome<HookOptions> {
+        let mut options =
+            HookOptions::new(ManagedGroup::new(machine, EntryTitle::new(&self.group)?)?);
         if self.reuse_matching_entries {
             options.menu_update.adoption = AdoptionPolicy::UniqueLegacyTitle;
         }
@@ -2292,7 +2313,7 @@ mod tests {
             ))
             .unwrap();
             settings.validate_file().unwrap();
-            let options = settings.hook_options(machine, None).unwrap();
+            let options = settings.hook_options(machine, None, true).unwrap();
             assert_eq!(
                 options.generator_order(&"linux".parse().unwrap()),
                 ["booster"]
@@ -2302,6 +2323,24 @@ mod tests {
                 ["mkinitcpio", "dracut"]
             );
         }
+    }
+
+    #[test]
+    fn menu_only_hooks_skip_unreadable_build_inputs_until_a_rebuild_is_needed() {
+        let temp = tempfile::tempdir().unwrap();
+        let settings: Settings = toml::from_str("[hook]\ngroup='Trial'").unwrap();
+        let machine = "0123456789abcdef0123456789abcdef".parse().unwrap();
+        // A directory cannot be read as a kernel command line.
+        assert!(
+            settings
+                .hook_options_with_source(machine, None, false, temp.path())
+                .is_ok()
+        );
+        assert!(
+            settings
+                .hook_options_with_source(machine, None, true, temp.path())
+                .is_err()
+        );
     }
 
     #[test]
@@ -2322,7 +2361,7 @@ mod tests {
         );
         assert_eq!(
             settings
-                .hook_options(machine, None)
+                .hook_options(machine, None, true)
                 .unwrap()
                 .command_line
                 .unwrap()
@@ -2332,7 +2371,9 @@ mod tests {
         settings.hook.as_mut().unwrap().cmdline = None;
         // An unavailable config proves recovery options never consult the live menu.
         settings.config = "/nonexistent/limine.conf".into();
-        let options = settings.hook_options(machine, None).unwrap();
+        let options = settings
+            .hook_options_with_source(machine, None, true, Path::new("/nonexistent/cmdline"))
+            .unwrap();
         assert!(options.command_line.is_none());
         assert!(options.require_command_line);
     }

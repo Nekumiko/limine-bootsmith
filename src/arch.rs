@@ -562,6 +562,8 @@ pub struct AdditionalEntries {
 
 #[derive(Debug)]
 pub struct KernelFailure {
+    /// A managed entry with the same identity exists before and after publication.
+    pub retained_entry: bool,
     pub pkgbase: Pkgbase,
     pub version: String,
     pub error: HookError,
@@ -903,6 +905,7 @@ fn run_hook_impl(
                 Err(error) => {
                     failed.insert(kernel.base.clone());
                     failures.push(KernelFailure {
+                        retained_entry: false,
                         pkgbase: kernel.base.clone(),
                         version: kernel.version.clone(),
                         error,
@@ -947,6 +950,7 @@ fn run_hook_impl(
                 Err(error) => {
                     failed.insert(kernel.base.clone());
                     failures.push(KernelFailure {
+                        retained_entry: false,
                         pkgbase: kernel.base.clone(),
                         version: kernel.version.clone(),
                         error,
@@ -1157,6 +1161,22 @@ fn run_hook_impl(
         warnings.extend(candidate.warnings);
         plan.finish_candidate(candidate.menu, candidate.assets);
     }
+    if !failures.is_empty() {
+        for &target in context.scope.targets() {
+            let before = current.semantic(target).map_err(io::Error::other)?;
+            let after = plan
+                .candidate()
+                .semantic(target)
+                .map_err(io::Error::other)?;
+            let old = managed_keys(&before, machine)?;
+            let new = managed_keys(&after, machine)?;
+            for failure in &mut failures {
+                failure.retained_entry |= old
+                    .intersection(&new)
+                    .any(|key| key.kernel() == &failure.pkgbase.kernel_id());
+            }
+        }
+    }
     let mut published = if let Some(prepared) = prepared {
         plan.apply_observed(lock, &current, prepared.baseline, deployment, observer)?
     } else {
@@ -1175,7 +1195,11 @@ fn run_hook_impl(
         }
     }
     if !snapshot && let Err(error) = published.prune_in_place(context, retention, observer) {
-        cleanup_failures.push(HookCleanupFailure::Retention(error));
+        if matches!(error, PublishError::DeferredDeletion { .. }) {
+            warnings.push(error.to_string());
+        } else {
+            cleanup_failures.push(HookCleanupFailure::Retention(error));
+        }
     }
     Ok(HookResult {
         built,
@@ -1219,6 +1243,23 @@ pub fn validate_update_menu(
         )));
     }
     Ok(())
+}
+
+fn managed_keys(
+    view: &crate::config::semantic::SemanticConfig,
+    machine: MachineId,
+) -> Result<BTreeSet<KernelKey>, HookError> {
+    let mut keys = BTreeSet::new();
+    for root in view.roots() {
+        if EntryMetadata::read(root)?.machine_id == Some(machine) {
+            for entry in root.children() {
+                if let Some(key) = EntryMetadata::read(entry)?.kernel {
+                    keys.insert(key);
+                }
+            }
+        }
+    }
+    Ok(keys)
 }
 
 fn snapshot_kernel(key: &KernelKey, kind: EntryKind<'_>) -> bool {

@@ -3276,3 +3276,89 @@ fn first_hooks_transaction_defers_early_work_and_retries_after_failure() {
         "hook bootstrap\nhook bootstrap\nhook capture-removals\nhook bootstrap\n"
     );
 }
+
+#[test]
+fn only_deletion_denials_are_advisory_after_publication() {
+    let test = TestEsp::new();
+    test.install("6.1", "linux");
+    let scope = ValidationScope::Single(UEFI);
+    let resolver = disk(&test.esp, scope.targets());
+    let context = DeploymentContext {
+        scope: &scope,
+        resolver: &resolver,
+    };
+    let lock = test.lock();
+    let inventory = KernelInventory::discover(&test.modules).unwrap();
+    let policy = RetentionPolicy::new(1, 1);
+    let store = test._temp.path().join("producer");
+    let run = |blocked| {
+        run_hook(
+            &lock,
+            HookRequest {
+                inventory: &inventory,
+                targets: HookTargets {
+                    request: RebuildRequest::All,
+                    unavailable: Default::default(),
+                },
+                options: &HookOptions::new(group()),
+                deployment: ManifestPublication {
+                    context,
+                    mode: PublicationMode::Plain,
+                    minimum_free_bytes: 0,
+                },
+                retention: &policy,
+                producer_directory: &store,
+            },
+            &mut FakeBuilder::default(),
+            &mut |step, path: &Path| {
+                if step == blocked {
+                    Err(io::Error::new(
+                        io::ErrorKind::PermissionDenied,
+                        format!("denied {}", path.display()),
+                    ))
+                } else {
+                    Ok(())
+                }
+            },
+        )
+        .unwrap()
+    };
+    let first = run(PublishStep::BeforeDeletion);
+    assert!(first.cleanup_failures.is_empty());
+    let linux = test.modules.join("6.1/vmlinuz");
+    fs::write(&linux, b"updated kernel").unwrap();
+    let second = run(PublishStep::BeforeDeletion);
+    assert!(second.publication.config_changed);
+    assert!(second.cleanup_failures.is_empty());
+    assert!(
+        second
+            .warnings
+            .iter()
+            .any(|w| w
+                .contains("Retry cleanup with the same deployment settings and output directory")),
+        "{:?}",
+        second.warnings
+    );
+    assert_digests(&test.esp, &lock.read().unwrap());
+    let explicit = lock.prune(context, &policy, false, &mut |step, _: &Path| {
+        if step == PublishStep::BeforeDeletion {
+            Err(io::ErrorKind::PermissionDenied.into())
+        } else {
+            Ok(())
+        }
+    });
+    assert!(matches!(
+        explicit,
+        Err(PublishError::DeferredDeletion { .. })
+    ));
+    let failed_sync = run(PublishStep::CleanupSynced);
+    assert!(matches!(
+        failed_sync.cleanup_failures.as_slice(),
+        [HookCleanupFailure::Retention(PublishError::Step {
+            step: PublishStep::CleanupSynced,
+            ..
+        })]
+    ));
+    lock.prune(context, &policy, false, &mut NoObserver)
+        .unwrap();
+}

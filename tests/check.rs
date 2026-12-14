@@ -101,7 +101,10 @@ fn distinguishes_clap_usage_post_parse_usage_and_bad_utf8() {
         .output()
         .unwrap();
     assert_eq!(clap.status.code(), Some(2));
-    assert!(clap.stdout.is_empty());
+    assert_eq!(
+        serde_json::from_slice::<serde_json::Value>(&clap.stdout).unwrap()["error"]["code"],
+        "invalid_usage"
+    );
     assert!(String::from_utf8_lossy(&clap.stderr).contains("cannot be used with"));
 
     let usage = envelope(

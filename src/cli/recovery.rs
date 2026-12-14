@@ -78,8 +78,9 @@ pub(super) fn run(settings: Settings, args: &Cli, phase: RecoveryPhase) -> Outco
         enrollment.check_inferred_signer()?;
     }
     let lock = lock.with_recovery_context(context);
-    let mut options = settings.hook_options(hook.machine()?, None)?;
-    settings.select_generator(&mut options, inventory.kernels().next().is_some())?;
+    let will_build = inventory.kernels().next().is_some();
+    let mut options = settings.hook_options(hook.machine()?, None, will_build)?;
+    settings.select_generator(&mut options, will_build)?;
     let mut signer = settings.enrollment.as_ref().map(EnrollmentSettings::runner);
     let mut mode = EnrollmentSettings::mode(
         settings.enrollment.as_ref(),

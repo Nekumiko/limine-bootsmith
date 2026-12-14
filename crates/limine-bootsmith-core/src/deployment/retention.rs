@@ -354,7 +354,11 @@ impl LockedConfig {
         preview: bool,
         observer: &mut impl PublishObserver,
     ) -> Result<PruneReport, PublishError> {
-        self.prune_inner(context, policy, preview, true, observer)
+        let result = self.prune_inner(context, policy, preview, true, observer);
+        if matches!(result, Err(PublishError::DeferredDeletion { .. })) {
+            self.verify_volume()?;
+        }
+        result
     }
 
     pub fn rotate_backups(
@@ -468,7 +472,7 @@ impl LockedConfig {
             if recorded != Some(&current) {
                 return Err(PublishError::Collision(path.clone()));
             }
-            self.volume.unlink(path, false)?;
+            delete_retired(&self.volume, path, false, observer)?;
             sync_directory(
                 &self.volume,
                 path.parent().expect("artifact directory"),
@@ -874,6 +878,28 @@ struct RetentionPaths {
     tombstones: Vec<PathBuf>,
 }
 
+// Only failures removing an already retired or unreferenced file can be
+// deferred. Verification, renames and durability barriers remain mandatory.
+fn delete_retired(
+    volume: &MountedRoot,
+    path: &Path,
+    directory: bool,
+    observer: &mut impl PublishObserver,
+) -> Result<(), PublishError> {
+    observer
+        .after(PublishStep::BeforeDeletion, path)
+        .and_then(|()| volume.unlink(path, directory))
+        .map_err(|error| match error.kind() {
+            io::ErrorKind::PermissionDenied
+            | io::ErrorKind::ResourceBusy
+            | io::ErrorKind::WouldBlock => PublishError::DeferredDeletion {
+                path: path.into(),
+                error,
+            },
+            _ => PublishError::Io(error),
+        })
+}
+
 fn remove_tombstone(
     volume: &MountedRoot,
     path: &Path,
@@ -886,9 +912,9 @@ fn remove_tombstone(
         if !entry.file_type()?.is_file() {
             return Err(PublishError::InvalidPath(child));
         }
-        volume.unlink(&child, false)?;
+        delete_retired(volume, &child, false, observer)?;
     }
-    volume.unlink(path, true)?;
+    delete_retired(volume, path, true, observer)?;
     sync_directory(
         volume,
         path.parent().expect("pair store"),

@@ -1,35 +1,24 @@
 # Arch hooks
 
-Hook installation is opt-in. Install `limine-bootsmith` in `/usr/bin`
-and the executable [hook wrapper](limine-bootsmith-hook) in
-`/usr/share/libalpm/scripts`. After verifying the
-deployment on a disposable installation, install the `.hook` files in
-`/etc/pacman.d/hooks`. The shipped `90-mkinitcpio-install.hook` replaces
-mkinitcpio's install hook and preserves the mkinitcpio 42.2 kernel, shared
-dependency, and package triggers. Kernel image upgrades rebuild the
-affected kernel. Changes to shared initcpio hooks, firmware, and other
-shared dependencies rebuild all installed kernels, including on removal.
-The removal hooks capture kernel ownership before the package
-transaction and update entries against the installed inventory afterward.
-The `96` hook updates Limine and its recovery entries after the loader and
-recovery package hooks have finished. When installing the Bootsmith packages,
-it can also deploy Limine from the packaged EFI image if the loader is
-missing and the ESP and kernel inputs are available. See
-[Install Limine](../../README.md#install-limine) for the default paths,
-firmware registration, and Secure Boot requirements.
+## Install the hooks
+
+Install [the CLI](../../README.md#getting-started) alone for manual use.
+Add `limine-bootsmith-hooks`
+to rebuild kernels and update the menu automatically after package changes.
+
+**The first hooks installation can replace a verified unowned Limine loader
+at the standard path and start a fresh menu.** Before switching providers,
+keep an independent boot route available and preview the replacement with
+`sudo limine-bootsmith install --force --dry-run`. For a clean ESP, use
+`sudo limine-bootsmith install --dry-run`. An existing Bootsmith installation
+record prevents a reset on reinstall. See [Install Limine](../../docs/guide.md#install-limine)
+for prerequisites, firmware registration and Secure Boot.
 
 Disable the previous entry tool's deployment and removal hooks before
 enabling this set. Mask the stock mkinitcpio removal hook if its presets own
 files referenced by retained configs. Check both tools' installed hooks
 under `/usr/share/libalpm/hooks` and any overrides under
 `/etc/pacman.d/hooks`.
-
-Run `limine-bootsmith update --reuse-matching-entries` to adopt uniquely
-matching legacy groups and entries. If it reports ambiguous matches, resolve
-them before retrying. `--dry-run` previews the build inputs. Bootsmith matches
-the rebuilt kernel entries to the old menu when applying the update.
-If the existing managed kernel entries lack generator metadata, set
-`hook.legacy_generator` to the generator that built them, such as `mkinitcpio`.
 
 With Booster, disable the stock Booster image-generation hook for
 the kernels Bootsmith manages. With dracut, disable the distribution's
@@ -39,8 +28,7 @@ kernel or generator packages, firmware, and microcode trigger
 the same Bootsmith entry update. Check your installed libalpm hooks
 before switching ownership.
 
-Run `limine-bootsmith update --dry-run` to check the ESP, loader, config, and
-planned generator invocations. The hooks read the default settings file at
+The hooks read the default settings file at
 `/etc/limine-bootsmith/settings.toml`. Install any overrides there before
 enabling them. For layouts that require explicit bindings, use the commented
 ESP example in [settings.toml.example](settings.toml.example) and include every
@@ -48,10 +36,58 @@ firmware/CPU/loader target that uses the config. Both CLI and hook writes take
 the same `.limine-bootsmith.lock` in the boot volume root. Generator output is
 labeled with the generator, kernel, and build variant.
 
+## How pacman updates work
+
+The `90` hook replaces mkinitcpio's install hook. A kernel image upgrade
+rebuilds the affected kernel. Shared dependency changes can rebuild all
+installed kernels. Before removal, the `60` hook records kernel ownership
+without building or signing. The `95` hook reconciles the menu afterward.
+The `96` hook refreshes Limine and Recovery entries after their package hooks.
+
+On first installation the [install script](limine-bootsmith-hooks.install)
+writes `defer` to `/var/lib/limine-bootsmith/first-install`. The `90` and `95`
+hooks defer work to the `96` hook, which starts one build of all kernels.
+The [wrapper](limine-bootsmith-hook) marks the operation for retry before
+starting Bootsmith and clears the marker on success.
+
+### Retry a failed bootstrap
+
+Pacman has already committed the packages if bootstrap fails. Resolve the
+diagnostic and retry through the wrapper so it clears the pending marker.
+
+```sh
+sudo /usr/share/libalpm/scripts/limine-bootsmith-hook bootstrap
+```
+
+Later kernel maintenance also retries a pending bootstrap. Check the boot
+path before rebooting.
+
+## Manual hook setup
+
+For a source installation, first [install Limine manually](../../docs/guide.md#manual-installation).
+The wrapper calls `/usr/bin/limine-bootsmith`. Install the matching CLI there
+and the executable wrapper in `/usr/share/libalpm/scripts`. Install
+`90-mkinitcpio-install.hook` in `/etc/pacman.d/hooks` and the other three
+`.hook` files in `/usr/share/libalpm/hooks`. Copying files alone does not run
+the package install script or trigger bootstrap. Avoid overwriting files
+owned by installed packages.
+
+When packaging the hooks, include the install script and Recovery callbacks
+and declare conflicts with competing deployment providers.
+
+## Kernel and menu settings
+
+To adopt uniquely matching legacy groups and entries in an existing menu,
+run `sudo limine-bootsmith update --reuse-matching-entries`. If it reports ambiguous matches, resolve
+them before retrying. `--dry-run` previews the build inputs. Bootsmith matches
+the rebuilt kernel entries to the old menu when applying the update.
+If the existing managed kernel entries lack generator metadata, set
+`hook.legacy_generator` to the generator that built them, such as `mkinitcpio`.
+
 The host kernel store holds completed `entries.toml` manifests and their
 artifacts for replay with `deploy`. Set `hook.producer_store` to move it from
 `/var/lib/limine-bootsmith/kernels`. ESP backup rotation and artifact cleanup
-use the separate [retention policy](../../README.md#cleanup).
+use the separate [retention policy](../../docs/guide.md#cleanup).
 
 Set `hook.cmdline` to override `/etc/kernel/cmdline`. Bootsmith removes
 `initrd=` arguments from the command line and uses their unique paths after
@@ -100,6 +136,9 @@ a verified rebuilt kernel if the configured default is unavailable, including
 when its required files or firmware entry are missing. Recovery skips
 unavailable entries from `[entries]` and reports them. Provide the kernel
 command line in the snapshot's settings or its `/etc/kernel/cmdline`.
+For a standard installation Bootsmith also stores the successful baseline
+in `/etc/limine-bootsmith/cmdline-MACHINEID`. Recovery accepts that file only
+on the snapshot filesystem. Take a new snapshot after deployment.
 Bootsmith checks the live Secure Boot state for snapshot UKIs and refreshes
 the managed EFI fallback when enabled. If fallback maintenance is disabled,
 the callback reports that the existing fallback may still refer to kernels
@@ -120,12 +159,41 @@ rebuilds the kernel's boot images and updates the bound menu.
 
 ```sh
 printf '%s\n' 'usr/lib/modules/VERSION/vmlinuz' |
-    /usr/share/libalpm/scripts/limine-bootsmith-hook rebuild
+    sudo /usr/share/libalpm/scripts/limine-bootsmith-hook rebuild
 ```
 
-See the [deployment and recovery commands](../../README.md#update-an-installation).
+See the [deployment and recovery commands](../../docs/guide.md#update-an-installation).
 
 When distributing the packages, include the [MIT license](../../LICENSE)
 for Bootsmith and the [GPL-2.0-only license](../../LICENSES/GPL-2.0-only.txt)
 and [third-party notices](../../THIRD_PARTY_NOTICES.md) for the adapted
 mkinitcpio hook.
+
+## Verification on 2026-12-14
+
+To test an externally built hooks package, run
+`./test-transaction /path/to/limine-bootsmith-hooks-0.2.0-1-x86_64.pkg.tar.zst`
+from this directory on a host with user namespaces enabled. This test uses
+pacman inside a temporary root with a recording CLI and fixture packages.
+The combined transaction ran the 90 hook, Recovery installation and the 96
+hook in order. It called bootstrap once and did not repeat it on reinstall.
+
+The host had pacman 7.1.0.r9.g54d9411-6, Limine 12.11.3-1,
+mkinitcpio 42.2-1, Booster 0.13-1, systemd-ukify 262.2-1,
+sbsigntools 0.9.5-5.1 and cachyos-recovery 2026.11.29-1.
+Formatting, strict workspace Clippy and 203 workspace tests passed. Six tests
+were ignored by default. Separate runs passed the covering mount test, signed
+Limine digest test and real mkinitcpio and Booster UKI signing test.
+Booster could not read the host crypttab during the disposable test.
+
+Local output with absent settings and with empty settings produced identical
+entry lists for three installed kernels. The selected default was
+`CachyOS/linux-cachyos`, followed in menu order by the LTS and custom kernels.
+Semantic checks reported zero warnings and errors. Update previews succeeded.
+Failure injection tested finish and restore at every observed switch step in
+a temporary directory.
+
+No VM firmware was available. Before release, test real FAT publication and
+power loss, firmware boot selection, both Secure Boot states, key changes,
+Windows and Recovery, booting each kernel and restoring a snapshot. Exercise
+kernel upgrades and removals and verify booting the restored legacy menu.
