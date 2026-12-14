@@ -6,6 +6,16 @@ Install [the CLI](../../README.md#getting-started) alone for manual use.
 Add `limine-bootsmith-hooks`
 to rebuild kernels and update the menu automatically after package changes.
 
+Automatic installation requires x86-64 UEFI and access to firmware variables
+at `/sys/firmware/efi/efivars`. If `/sys/firmware/efi` is missing, check the
+boot mode before installing the hooks. On a legacy BIOS system, keep your
+existing boot management hooks and install only the CLI for menu inspection.
+
+**Installing the hooks puts Bootsmith first in UEFI boot order.** The other
+entries keep their relative order. Routine updates respect later changes.
+If the firmware keeps another entry first, Bootsmith prints a warning and
+a command to change the order. A one-time `BootNext` choice stays in effect.
+
 **The first hooks installation can replace a verified unowned Limine loader
 at the standard path and start a fresh menu.** Before switching providers,
 keep an independent boot route available and preview the replacement with
@@ -172,7 +182,7 @@ mkinitcpio hook.
 ## Verification on 2026-12-14
 
 To test an externally built hooks package, run
-`./test-transaction /path/to/limine-bootsmith-hooks-0.2.0-1-x86_64.pkg.tar.zst`
+`./test-transaction /path/to/limine-bootsmith-hooks-0.2.1-1-x86_64.pkg.tar.zst`
 from this directory on a host with user namespaces enabled. This test uses
 pacman inside a temporary root with a recording CLI and fixture packages.
 The combined transaction ran the 90 hook, Recovery installation and the 96

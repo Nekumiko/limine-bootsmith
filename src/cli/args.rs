@@ -103,11 +103,14 @@ pub(super) enum Operation {
     /// Recover an interrupted publication or clean up unused managed artifacts.
     #[command(subcommand)]
     Maintenance(Maintenance),
-    /// Install Bootsmith's Limine loader and build its first menu.
+    /// Install Bootsmith's Limine loader, build its menu and put it first in UEFI BootOrder.
     Install {
         /// Replace the selected Limine loader and discard all menu entries after backup.
         #[arg(long)]
         force: bool,
+        /// Keep the current UEFI boot priority and append any missing entry.
+        #[arg(long)]
+        preserve_boot_order: bool,
         /// Preview the target ESP and deployment without writing.
         #[arg(long)]
         dry_run: bool,

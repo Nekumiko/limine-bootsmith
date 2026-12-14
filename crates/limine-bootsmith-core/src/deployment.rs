@@ -30,8 +30,8 @@ pub use enrollment::{
 };
 pub use fallback::EfiFallback;
 pub use install::{
-    INSTALLED as INSTALLATION_MARKER, Installation, InstalledLoader, inspect_installation,
-    installation_pending,
+    INSTALLED as INSTALLATION_MARKER, Installation, InstalledLoader, PendingInstallation,
+    inspect_installation, installation_pending, pending_installation_kind,
 };
 pub use publish::{
     AssetKind, CleanupReport, ConfiguredAssetRole, DurablePublication, LockedConfig, NoObserver,

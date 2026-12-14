@@ -21,6 +21,15 @@ use super::{
 pub const INSTALLED: &str = ".limine-bootsmith.installed.toml";
 pub(super) const ENROLLED: &str = ".limine-bootsmith.enrolled";
 
+pub(super) fn read_loader_source(path: &Path) -> io::Result<Vec<u8>> {
+    fs::read(path).map_err(|error| {
+        io::Error::new(
+            error.kind(),
+            format!("cannot read Limine EFI source {}: {error}", path.display()),
+        )
+    })
+}
+
 /// Bootstrap a loader from the packaged image, optionally enrolling and signing it.
 pub struct Installation<'a> {
     pub replacement: Option<Blake2bDigest>,
@@ -87,6 +96,22 @@ pub fn installation_pending(
     binary: &Path,
     identity: &EspIdentity,
 ) -> Result<bool, PublishError> {
+    Ok(pending_installation_kind(boot, config, binary, identity)?.is_some())
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PendingInstallation {
+    First,
+    Repair,
+}
+
+/// Identify the deployment from its journal, even after the new marker is visible.
+pub fn pending_installation_kind(
+    boot: &Path,
+    config: &Path,
+    binary: &Path,
+    identity: &EspIdentity,
+) -> Result<Option<PendingInstallation>, PublishError> {
     let (boot, directory, config) = deployment_paths(boot, config)?;
     check_active_path(&boot, &config)?;
     let volume = MountedRoot::open(&boot, Some(identity))?;
@@ -98,9 +123,9 @@ pub fn installation_pending(
     volume.verify()?;
     if let Some(journal) = journal.filter(|journal| journal.is_initial()) {
         journal.check_installation_binding(&volume, &config, binary, identity)?;
-        return Ok(true);
+        return Ok(Some(journal.installation_kind()?));
     }
-    Ok(false)
+    Ok(None)
 }
 
 impl Installation<'_> {
@@ -237,7 +262,7 @@ impl Installation<'_> {
             Err(error) if error.kind() == io::ErrorKind::NotFound => {}
             Err(error) => return Err(error.into()),
         }
-        let image = fs::read(self.source)?;
+        let image = read_loader_source(self.source)?;
         if target.firmware() != Firmware::Uefi
             || target.loader() != EfiImage::parse(&image)?.architecture
             || enrolled_digest(&image)? != Blake2bDigest::from_bytes([0; 64])

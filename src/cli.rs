@@ -234,11 +234,38 @@ fn require_settings<T>(settings: Option<T>) -> Outcome<T> {
         .ok_or_else(|| io::Error::other("supply a TOML settings file with --settings FILE").into())
 }
 
+fn registration_priority(
+    operation: &Operation,
+    installing_loader: bool,
+    owned: bool,
+    pending: Option<PendingInstallation>,
+) -> Option<firmware::Priority> {
+    use firmware::Priority::{First, Preserve};
+    match operation {
+        Operation::Install {
+            preserve_boot_order: true,
+            ..
+        } => Some(Preserve),
+        Operation::Install { .. }
+        | Operation::Hook {
+            phase: HookPhase::Bootstrap,
+        } => Some(First),
+        // The journal predates any ownership marker published by this switch.
+        _ if installing_loader => Some(match pending {
+            Some(PendingInstallation::First) => First,
+            Some(PendingInstallation::Repair) => Preserve,
+            None if owned => Preserve,
+            None => First,
+        }),
+        _ => None,
+    }
+}
+
 fn mutate(args: &Cli, mut settings: Settings) -> Outcome<ResultOutput> {
     let operation = &args.command;
     let dry_run = operation.dry_run();
     if let Operation::Maintenance(Maintenance::Recover { restore_previous }) = operation {
-        if settings.pending_installation && !restore_previous {
+        if settings.pending_installation.is_some() && !restore_previous {
             firmware::require_disk_menu()?;
         }
         let lock = settings.lock()?;
@@ -273,34 +300,37 @@ fn mutate(args: &Cli, mut settings: Settings) -> Outcome<ResultOutput> {
         return capture_removals(&settings, io::stdin().lock(), KernelInventory::pacman);
     }
     let installation = settings.initial_installation;
-    let bootstrap = matches!(
-        operation,
-        Operation::Hook {
-            phase: HookPhase::Bootstrap
-        }
-    );
     let install = matches!(operation, Operation::Install { .. });
-    let register = installation || install || bootstrap;
+    let register = registration_priority(
+        operation,
+        installation,
+        settings.owned_installation,
+        settings.pending_installation,
+    );
     // Owned bootstrap must publish deferred kernel changes even if NVRAM is unavailable.
-    if (installation || install) && !settings.pending_installation {
+    if let Some(priority) = register
+        && (installation || install)
+        && settings.pending_installation.is_none()
+    {
         firmware::require_disk_menu()?;
-        settings.check_installation_registration()?;
+        settings.check_installation_registration(priority)?;
         if !installation && settings.owned_installation && settings.config.is_file() {
             if dry_run {
                 settings.verify_installed_pair()?;
-            } else {
-                let lock = settings.lock()?;
-                settings.bind_installed_loader(&lock)?;
-                settings.register_installation()?;
+                return Ok(ResultOutput::new(
+                    format!("Checked installed menu\n  {}", priority.description()),
+                    json!({"config":settings.config,"rebuilt":false,"firmware":priority.plan()}),
+                ));
             }
-            return Ok(ResultOutput::new(
-                if dry_run {
-                    "Checked installed menu and firmware registration inputs"
-                } else {
-                    "Verified installed menu and firmware registration"
-                },
+            let lock = settings.lock()?;
+            settings.bind_installed_loader(&lock)?;
+            let registration = settings.register_installation(priority)?;
+            let mut output = ResultOutput::new(
+                "Verified installed menu",
                 json!({"config":settings.config,"rebuilt":false}),
-            ));
+            );
+            report_registration(&mut output, registration);
+            return Ok(output);
         }
     }
     let (install_lock, recovered_installation) = if installation && !dry_run {
@@ -317,7 +347,9 @@ fn mutate(args: &Cli, mut settings: Settings) -> Outcome<ResultOutput> {
         if report.is_some() {
             settings
                 .finish_initial_installation(&lock)
-                .map_err(|error| registration_pending(args, error))?;
+                .map_err(|error| {
+                    registration_pending(args, register.expect("recovered installation"), error)
+                })?;
         }
         (Some(lock), report)
     } else {
@@ -332,7 +364,9 @@ fn mutate(args: &Cli, mut settings: Settings) -> Outcome<ResultOutput> {
         register,
     );
     if recovered {
-        result.map_err(|error| registration_pending(args, error))
+        result.map_err(|error| {
+            registration_pending(args, register.expect("recovered installation"), error)
+        })
     } else {
         result
     }
@@ -343,15 +377,20 @@ fn publish_request(
     settings: &Settings,
     install_lock: Option<LockedConfig>,
     recovered_installation: Option<PublishReport>,
-    register: bool,
+    register: Option<firmware::Priority>,
 ) -> Outcome<ResultOutput> {
     let operation = &args.command;
     let dry_run = operation.dry_run();
     let phase = publication_phase(operation, recovered_installation.is_some());
     if recovered_installation.is_some() && phase.is_none() {
         let mut output = publication_output(recovered_installation, None, None)?;
-        if let Err(error) = settings.register_installation() {
-            report_pending_registration(&mut output, args, &error.to_string());
+        if let Some(priority) = register {
+            match settings.register_installation(priority) {
+                Ok(registration) => report_registration(&mut output, registration),
+                Err(error) => {
+                    report_pending_registration(&mut output, args, priority, &error.to_string())
+                }
+            }
         }
         return Ok(output);
     }
@@ -439,6 +478,7 @@ fn publish_request(
         );
         return preview_update(
             settings,
+            register,
             default,
             package,
             source,
@@ -1014,6 +1054,7 @@ fn preview_discovered_entries(
 
 fn preview_update(
     settings: &Settings,
+    register: Option<firmware::Priority>,
     default: DefaultPolicy,
     package: Option<&Pkgbase>,
     source: MenuSource,
@@ -1145,7 +1186,7 @@ fn preview_update(
         if settings.replacement.is_some() {
             write!(
                 human,
-                "\n  Replace {} loader and sibling menu. All previous menu entries will be absent.\n  Backup  {}/.limine-bootsmith-replacements/\n  Signing  {}\n  Create fallback only in an empty location. Verify or append firmware entry. Builds are planned only",
+                "\n  Replace {} loader and sibling menu. All previous menu entries will be absent.\n  Backup  {}/.limine-bootsmith-replacements/\n  Signing  {}\n  Create fallback only in an empty location. Builds are planned only",
                 if settings.owned_installation {
                     "owned"
                 } else {
@@ -1216,7 +1257,17 @@ fn preview_update(
         },
     );
     if settings.initial_installation {
-        output.data["installation"] = json!({"replacement":settings.replacement.is_some(),"owned":settings.owned_installation,"enroll_and_sign":settings.enrollment.is_some(),"backup_directory":settings.replacement.map(|_|settings.config.with_file_name(".limine-bootsmith-replacements")),"fallback_if_free":settings.maintains_fallback(),"firmware":"reuse_or_append","builds_verified":false});
+        output.data["installation"] = json!({
+            "replacement": settings.replacement.is_some(),
+            "owned": settings.owned_installation,
+            "enroll_and_sign": settings.enrollment.is_some(),
+            "backup_directory": settings.replacement.map(|_| settings.config.with_file_name(".limine-bootsmith-replacements")),
+            "fallback_if_free": settings.maintains_fallback(),
+            "builds_verified": false,
+        });
+    }
+    if let Some(priority) = register {
+        output.preview_firmware(priority);
     }
     output.warnings = warnings;
     Ok(output)
@@ -1416,7 +1467,12 @@ fn retention_warnings(report: &PruneReport) -> impl Iterator<Item = String> {
 
 // Rebuild and install retries must keep the original destination. Never
 // replay destructive flags such as install --force or update adoption.
-fn retry_command(args: &Cli, kernel: Option<&Pkgbase>) -> String {
+enum Retry<'a> {
+    Register(firmware::Priority),
+    Rebuild(&'a Pkgbase),
+}
+
+fn retry_command(args: &Cli, retry: Retry<'_>) -> String {
     fn quote(value: &str) -> Option<String> {
         if value.chars().any(char::is_control) {
             return None;
@@ -1434,7 +1490,11 @@ fn retry_command(args: &Cli, kernel: Option<&Pkgbase>) -> String {
         quote(std::path::absolute(value).ok()?.to_str()?)
     }
 
-    let action = kernel.map_or_else(|| "install".to_owned(), |base| format!("rebuild {base}"));
+    let action = match retry {
+        Retry::Register(firmware::Priority::First) => "install".to_owned(),
+        Retry::Register(firmware::Priority::Preserve) => "install --preserve-boot-order".to_owned(),
+        Retry::Rebuild(base) => format!("rebuild {base}"),
+    };
     let render = || -> Option<String> {
         let mut words = Vec::new();
         if let Some(dir) = std::env::var_os(OUTPUT_DIR_ENV) {
@@ -1454,7 +1514,7 @@ fn retry_command(args: &Cli, kernel: Option<&Pkgbase>) -> String {
         for target in &args.boot_target {
             words.push(format!("--boot-target {target}"));
         }
-        if kernel.is_some() {
+        if matches!(retry, Retry::Rebuild(_)) {
             if let Some(generator) = &args.generator {
                 words.push(format!("--generator {}", quote(generator)?));
             }
@@ -1481,16 +1541,42 @@ struct PendingRegistration {
     retry: String,
 }
 
-fn registration_pending(args: &Cli, source: Box<dyn Error>) -> Box<dyn Error> {
+fn registration_pending(
+    args: &Cli,
+    priority: firmware::Priority,
+    source: Box<dyn Error>,
+) -> Box<dyn Error> {
     Box::new(PendingRegistration {
         source,
-        retry: retry_command(args, None),
+        retry: retry_command(args, Retry::Register(priority)),
     })
 }
 
-fn report_pending_registration(output: &mut ResultOutput, args: &Cli, reason: &str) {
+fn report_registration(output: &mut ResultOutput, registration: firmware::Registration) {
+    let entry = format!("Boot{:04X}", registration.id);
+    let status = if registration.first {
+        "first in BootOrder"
+    } else {
+        "registered"
+    };
+    output.human.push_str(&format!("\nUEFI {entry} {status}"));
+    output.data["firmware"] = json!({
+        "registered": true,
+        "entry": entry,
+        "first": registration.first,
+        "priority_command": registration.priority_command,
+    });
+    output.warnings.extend(registration.warnings);
+}
+
+fn report_pending_registration(
+    output: &mut ResultOutput,
+    args: &Cli,
+    priority: firmware::Priority,
+    reason: &str,
+) {
     output.partial = true;
-    let retry = retry_command(args, None);
+    let retry = retry_command(args, Retry::Register(priority));
     output.warnings.push(format!(
         "Firmware registration is pending. {reason}. After resolving the issue, run {retry}"
     ));
@@ -1504,7 +1590,7 @@ struct HookInvocation<'a> {
     package: Option<&'a Pkgbase>,
     source: MenuSource,
     installation: bool,
-    register: bool,
+    register: Option<firmware::Priority>,
 }
 
 // Finishing an interrupted install satisfies install, but updates and hooks
@@ -1703,17 +1789,16 @@ fn execute_hook(
     }
     result.warnings.extend(warnings);
     result.recovery = recovered_installation.or(recovered).or(result.recovery);
-    finish_hook(
-        args,
-        result,
-        register.then_some(|| settings.register_installation()),
-    )
+    finish_hook(args, result, register, |priority| {
+        settings.register_installation(priority)
+    })
 }
 
 fn finish_hook(
     args: &Cli,
     result: HookResult,
-    register: Option<impl FnOnce() -> Outcome<()>>,
+    priority: Option<firmware::Priority>,
+    register: impl FnOnce(firmware::Priority) -> Outcome<firmware::Registration>,
 ) -> Outcome<ResultOutput> {
     let complete = result.failures.is_empty()
         && result.unavailable.is_empty()
@@ -1734,7 +1819,7 @@ fn finish_hook(
     include_menu_changes(&mut output, &result.summary);
     let mut failures = Vec::new();
     for failure in result.failures {
-        let retry = retry_command(args, Some(&failure.pkgbase));
+        let retry = retry_command(args, Retry::Rebuild(&failure.pkgbase));
         let retained = if failure.retained_entry {
             "Kept a previous managed entry."
         } else {
@@ -1769,11 +1854,16 @@ fn finish_hook(
             "kernel directory {unavailable} is absent from the installed inventory"
         ));
     }
-    if let Some(register) = register {
+    if let Some(priority) = priority {
         if !complete {
-            report_pending_registration(&mut output, args, "The update is incomplete");
-        } else if let Err(error) = register() {
-            report_pending_registration(&mut output, args, &error.to_string());
+            report_pending_registration(&mut output, args, priority, "The update is incomplete");
+        } else {
+            match register(priority) {
+                Ok(registration) => report_registration(&mut output, registration),
+                Err(error) => {
+                    report_pending_registration(&mut output, args, priority, &error.to_string())
+                }
+            }
         }
     }
     Ok(output)
@@ -1886,6 +1976,58 @@ mod tests {
     }
 
     #[test]
+    fn only_install_and_bootstrap_request_priority_on_an_owned_system() {
+        use firmware::Priority::{First, Preserve};
+        for command in [
+            vec!["bootsmith", "install"],
+            vec!["bootsmith", "hook", "bootstrap"],
+        ] {
+            let args = Cli::try_parse_from(command).unwrap();
+            assert_eq!(
+                registration_priority(&args.command, false, true, None),
+                Some(First)
+            );
+        }
+        for command in [
+            vec!["bootsmith", "update"],
+            vec!["bootsmith", "hook", "rebuild"],
+        ] {
+            let args = Cli::try_parse_from(command).unwrap();
+            assert_eq!(
+                registration_priority(&args.command, false, true, None),
+                None
+            );
+            assert_eq!(
+                registration_priority(&args.command, true, true, None),
+                Some(Preserve)
+            );
+            assert_eq!(
+                registration_priority(&args.command, true, false, None),
+                Some(First)
+            );
+        }
+    }
+
+    #[test]
+    fn recovery_uses_ownership_before_the_interrupted_switch() {
+        for command in [
+            vec!["bootsmith", "update"],
+            vec!["bootsmith", "hook", "rebuild"],
+        ] {
+            let args = Cli::try_parse_from(command).unwrap();
+            for (kind, priority) in [
+                (PendingInstallation::First, firmware::Priority::First),
+                (PendingInstallation::Repair, firmware::Priority::Preserve),
+            ] {
+                assert_eq!(
+                    registration_priority(&args.command, true, true, Some(kind)),
+                    Some(priority)
+                );
+            }
+        }
+    }
+
+    #[test]
     fn registration_preserves_advice_and_reports_failure_after_publication() {
         let args = Cli::try_parse_from(["bootsmith", "update"]).unwrap();
         let result = || HookResult {
@@ -1900,24 +2042,52 @@ mod tests {
             cleanup_failures: vec![],
         };
         let mut called = false;
-        let output = finish_hook(
-            &args,
-            result(),
-            Some(|| {
-                called = true;
-                Ok(())
-            }),
-        )
+        let output = finish_hook(&args, result(), Some(firmware::Priority::First), |_| {
+            called = true;
+            Ok(firmware::Registration {
+                id: 8,
+                first: true,
+                warnings: vec![],
+                priority_command: None,
+            })
+        })
         .unwrap();
         assert!(called && !output.partial);
-        let output = finish_hook(
-            &args,
-            result(),
-            Some(|| Err(io::Error::other("NVRAM unavailable").into())),
-        )
+        assert_eq!(output.data["firmware"]["first"], true);
+        let command = "sudo efibootmgr --bootorder 0008,0000";
+        let output = finish_hook(&args, result(), Some(firmware::Priority::First), |_| {
+            Ok(firmware::Registration {
+                id: 8,
+                first: false,
+                warnings: vec![format!("To prioritize Bootsmith, run {command}")],
+                priority_command: Some(command.into()),
+            })
+        })
+        .unwrap();
+        assert!(!output.partial);
+        assert!(output.human.contains("Boot0008 registered"));
+        assert_eq!(output.data["firmware"]["priority_command"], command);
+        assert!(output.data.get("registration_retry").is_none());
+        assert!(output.warnings.iter().all(|w| !w.contains("pending")));
+        let output = finish_hook(&args, result(), Some(firmware::Priority::Preserve), |_| {
+            Err(io::Error::other("NVRAM unavailable").into())
+        })
         .unwrap();
         assert!(output.partial);
-        assert!(output.warnings[1].contains("limine-bootsmith install"));
+        let retry = output.data["registration_retry"].as_str().unwrap();
+        assert_eq!(retry, "limine-bootsmith install --preserve-boot-order");
+        assert!(output.warnings[1].contains(retry));
+        let retry_args = Cli::try_parse_from(retry.split_whitespace()).unwrap();
+        assert_eq!(
+            registration_priority(&retry_args.command, false, true, None),
+            Some(firmware::Priority::Preserve)
+        );
+        let pending = registration_pending(
+            &args,
+            firmware::Priority::Preserve,
+            Box::new(PublishError::StaleConfig),
+        );
+        assert!(pending.to_string().contains(retry));
         let args = Cli::try_parse_from([
             "bootsmith",
             "--settings",
@@ -1945,11 +2115,9 @@ mod tests {
                 retained_entry: true,
                 error: HookError::DuplicatePkgbase,
             });
-        let output = finish_hook(
-            &args,
-            recovered,
-            Some(|| panic!("incomplete update must defer registration")),
-        )
+        let output = finish_hook(&args, recovered, Some(firmware::Priority::First), |_| {
+            panic!("incomplete update must defer registration")
+        })
         .unwrap();
         let prefix = "limine-bootsmith --settings /other/host.toml --boot-root /other/boot --boot-config /other/boot/limine.conf --efi-loader /other/boot/loader.efi --boot-target UEFI/x86-64/x86-64";
         let install = format!("{prefix} install");
@@ -1965,7 +2133,11 @@ mod tests {
                 .iter()
                 .any(|w| w.contains("registration is pending") && w.contains(&install))
         );
-        let fatal = registration_pending(&args, Box::new(PublishError::StaleConfig));
+        let fatal = registration_pending(
+            &args,
+            firmware::Priority::First,
+            Box::new(PublishError::StaleConfig),
+        );
         assert!(fatal.to_string().contains(&install));
         assert!(fatal.source().unwrap().is::<PublishError>());
 
@@ -1978,7 +2150,8 @@ mod tests {
         let output = finish_hook(
             &args,
             unsafe_result,
-            Some(|| panic!("stale publication must not register")),
+            Some(firmware::Priority::First),
+            |_| panic!("stale publication must not register"),
         )
         .unwrap();
         assert!(output.partial);

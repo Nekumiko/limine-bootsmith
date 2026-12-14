@@ -367,107 +367,184 @@ pub(super) fn installation_esp(boot: &Path) -> io::Result<Option<BlockVolume>> {
     Ok(result.cloned())
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Priority {
+    First,
+    Preserve,
+}
+
+impl Priority {
+    pub(super) fn plan(self) -> &'static str {
+        match self {
+            Self::First => "prioritize",
+            Self::Preserve => "reuse_or_append",
+        }
+    }
+
+    pub(super) fn description(self) -> &'static str {
+        match self {
+            Self::First => "Put Bootsmith first in UEFI BootOrder",
+            Self::Preserve => "Preserve UEFI boot priority",
+        }
+    }
+}
+
+enum RegistrationPlan {
+    Listed { id: u16, order: Vec<u16> },
+    Write(Command),
+}
+
+#[derive(Debug)]
+pub(super) struct Registration {
+    pub id: u16,
+    pub first: bool,
+    pub warnings: Vec<String>,
+    pub priority_command: Option<String>,
+}
+
+fn ordered_entries(id: u16, order: &[u16], priority: Priority) -> String {
+    let others = order.iter().copied().filter(|entry| *entry != id);
+    (priority == Priority::First)
+        .then_some(id)
+        .into_iter()
+        .chain(others)
+        .chain((priority == Priority::Preserve).then_some(id))
+        .map(|entry| format!("{entry:04X}"))
+        .collect::<Vec<_>>()
+        .join(",")
+}
+
+fn boot_next() -> io::Result<Option<u16>> {
+    match variable("BootNext", EFI_GLOBAL) {
+        Ok(bytes) => Ok(Some(u16::from_le_bytes(
+            bytes.try_into().map_err(|_| invalid("invalid BootNext"))?,
+        ))),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(error),
+    }
+}
+
 pub(super) fn register_limine(
     boot: &Path,
     binary: &Path,
     identity: &EspIdentity,
-) -> io::Result<()> {
-    if let Some(mut command) = limine_registration(boot, binary, identity)? {
-        efibootmgr(&mut command)?;
-        if limine_registration(boot, binary, identity)?.is_some() {
-            return Err(invalid(
-                "firmware did not retain the active BootOrder entry",
-            ));
-        }
-    }
-    Ok(())
+    priority: Priority,
+) -> io::Result<Registration> {
+    apply_registration(
+        priority,
+        || limine_registration(boot, binary, identity, priority),
+        efibootmgr,
+        boot_next,
+    )
 }
 
-/// Check the first active route independently of whether a matching entry exists.
-pub(super) fn check_next_route(
-    boot: &Path,
-    binary: &Path,
-    identity: &EspIdentity,
-) -> io::Result<()> {
-    let next = match variable("BootNext", EFI_GLOBAL) {
-        Ok(bytes) => Some(u16::from_le_bytes(
-            bytes.try_into().map_err(|_| invalid("invalid BootNext"))?,
-        )),
-        Err(error) if error.kind() == io::ErrorKind::NotFound => None,
-        Err(error) => return Err(error),
-    };
-    for id in next.into_iter().chain(boot_order()?) {
-        let option = match LoadOption::read(id) {
-            Ok(option) => option,
-            Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
-            Err(error) => {
-                return Err(io::Error::other(format!(
-                    "cannot verify next boot through Boot{id:04X}: {error}"
-                )));
-            }
-        };
-        if !option.active && next != Some(id) {
-            continue;
+fn apply_registration(
+    priority: Priority,
+    mut inspect: impl FnMut() -> io::Result<RegistrationPlan>,
+    run: impl FnOnce(&mut Command) -> io::Result<()>,
+    next: impl FnOnce() -> io::Result<Option<u16>>,
+) -> io::Result<Registration> {
+    use RegistrationPlan::{Listed, Write};
+    let mut write_error = None;
+    let (id, order) = match inspect()? {
+        Listed { id, order } if order.first() == Some(&id) || priority == Priority::Preserve => {
+            (id, order)
         }
-        let same_partition = identity
-            .partition_uuid
-            .as_ref()
-            .is_some_and(|uuid| uuid.eq_ignore_ascii_case(&option.partition));
-        if same_partition && option.optional_data.is_empty() {
-            let relative = binary.strip_prefix(boot).map_err(io::Error::other)?;
-            if option
-                .file
-                .as_os_str()
-                .eq_ignore_ascii_case(relative.as_os_str())
-            {
-                return Ok(());
-            }
-            if option
-                .file
-                .as_os_str()
-                .eq_ignore_ascii_case("EFI/BOOT/BOOTX64.EFI")
-            {
-                let config = config_on(boot, &option.file.with_file_name("limine.conf"))?;
-                if let Some(config) = config {
-                    if fs::read(boot.join(&option.file))? == fs::read(binary)?
-                        && fs::read(&config)? == fs::read(binary.with_file_name("limine.conf"))?
-                    {
-                        return Ok(());
-                    }
-                    return Err(io::Error::other(format!(
-                        "Boot{id:04X} uses {} with {}. Select {} in firmware to boot the new menu",
-                        option.file.display(),
-                        config.display(),
-                        binary.display()
-                    )));
+        plan => {
+            let mut command = match plan {
+                Write(command) => command,
+                Listed { id, order } => set_order(id, &order, priority),
+            };
+            // Even a failed write may have registered the loader. Verify the actual state.
+            write_error = run(&mut command).err();
+            match inspect()? {
+                Listed { id, order } => (id, order),
+                Write(_) => {
+                    return Err(write_error.unwrap_or_else(|| {
+                        invalid("firmware did not retain the active BootOrder entry")
+                    }));
                 }
             }
         }
-        return Err(io::Error::other(format!(
-            "Boot{id:04X} precedes Bootsmith and loads {}. Choose {} in firmware to boot the new menu",
-            option.file.display(),
-            binary.display()
-        )));
+    };
+    let first = order.first() == Some(&id);
+    let mut warnings = Vec::new();
+    let mut priority_command = None;
+    if !first {
+        let command = format!(
+            "sudo efibootmgr --bootorder {}",
+            ordered_entries(id, &order, Priority::First)
+        );
+        let reason = write_error
+            .map(|error| format!(" {error}."))
+            .unwrap_or_default();
+        warnings.push(format!(
+            "Boot{id:04X} is registered but is not first in BootOrder.{reason} To prioritize Bootsmith, run {command}"
+        ));
+        priority_command = Some(command);
     }
-    Err(invalid("no active EFI boot route found"))
+    match next() {
+        Ok(Some(other)) if other != id => warnings.push(format!(
+            "BootNext selects Boot{other:04X} once before BootOrder. Bootsmith is registered as Boot{id:04X}. To boot it once instead, run sudo efibootmgr --bootnext {id:04X}"
+        )),
+        Err(error) => warnings.push(format!(
+            "Boot{id:04X} is registered. Cannot check the one-time BootNext override ({error}). Inspect it with sudo efibootmgr -v"
+        )),
+        _ => {}
+    }
+    Ok(Registration {
+        id,
+        first,
+        warnings,
+        priority_command,
+    })
 }
 
 pub(super) fn check_limine_registration(
     boot: &Path,
     binary: &Path,
     identity: &EspIdentity,
+    priority: Priority,
 ) -> io::Result<()> {
-    if limine_registration(boot, binary, identity)?.is_some() {
+    if matches!(
+        limine_registration(boot, binary, identity, priority)?,
+        RegistrationPlan::Write(_)
+    ) {
         efibootmgr(Command::new("efibootmgr").arg("--version"))?;
     }
     Ok(())
+}
+
+fn firmware_entries(dir: &Path) -> io::Result<fs::ReadDir> {
+    fs::read_dir(dir).map_err(|error| {
+        if error.kind() == io::ErrorKind::NotFound
+            && let Some(efi) = dir.parent()
+            && matches!(efi.try_exists(), Ok(false))
+        {
+            return io::Error::new(
+                error.kind(),
+                format!(
+                    "Limine installation requires UEFI. {} is missing. Check whether the system booted in legacy BIOS mode",
+                    efi.display()
+                ),
+            );
+        }
+        io::Error::new(
+            error.kind(),
+            format!(
+                "cannot read UEFI variables at {}: {error}. Check efivarfs and its mount permissions",
+                dir.display()
+            ),
+        )
+    })
 }
 
 fn limine_registration(
     boot: &Path,
     binary: &Path,
     identity: &EspIdentity,
-) -> io::Result<Option<Command>> {
+    priority: Priority,
+) -> io::Result<RegistrationPlan> {
     let partition = identity
         .partition_uuid
         .as_deref()
@@ -482,9 +559,8 @@ fn limine_registration(
         Err(error) if error.kind() == io::ErrorKind::NotFound => Vec::new(),
         Err(error) => return Err(error),
     };
-    let dir = Path::new(VARS);
-    let mut unlisted = None;
-    for entry in fs::read_dir(dir)? {
+    let mut matches = std::collections::BTreeSet::new();
+    for entry in firmware_entries(Path::new(VARS))? {
         let entry = entry?;
         let name = entry.file_name();
         let Some(id) = name
@@ -506,23 +582,11 @@ fn limine_registration(
                 .is_some_and(|path| path.eq_ignore_ascii_case(firmware_path))
             && option.optional_data.is_empty()
         {
-            if order.contains(&id) {
-                return Ok(None);
-            }
-            unlisted = Some(id);
+            matches.insert(id);
         }
     }
-    if let Some(id) = unlisted {
-        let order = order
-            .iter()
-            .copied()
-            .chain([id])
-            .map(|id| format!("{id:04X}"))
-            .collect::<Vec<_>>()
-            .join(",");
-        let mut command = Command::new("efibootmgr");
-        command.args(["--bootorder", &order]);
-        return Ok(Some(command));
+    if let Some(plan) = existing_entry(&order, &matches, priority) {
+        return Ok(plan);
     }
     let volume =
         installation_esp(boot)?.ok_or_else(|| invalid("the installed ESP is unavailable"))?;
@@ -540,9 +604,52 @@ fn limine_registration(
     let number = volume
         .partn
         .ok_or_else(|| invalid("cannot find the ESP's partition number"))?;
+    Ok(RegistrationPlan::Write(create_entry(
+        &disk,
+        number,
+        firmware_path,
+        priority,
+        order.len(),
+    )))
+}
+
+fn set_order(id: u16, order: &[u16], priority: Priority) -> Command {
     let mut command = Command::new("efibootmgr");
+    command.args(["--bootorder", &ordered_entries(id, order, priority)]);
     command
-        .args(["--create", "--index", &order.len().to_string(), "--disk"])
+}
+
+fn existing_entry(
+    order: &[u16],
+    matches: &std::collections::BTreeSet<u16>,
+    priority: Priority,
+) -> Option<RegistrationPlan> {
+    // Prefer the earliest matching active entry, independent of efivarfs scan order.
+    if let Some(&id) = order.iter().find(|id| matches.contains(id)) {
+        return Some(RegistrationPlan::Listed {
+            id,
+            order: order.to_vec(),
+        });
+    }
+    matches
+        .first()
+        .map(|&id| RegistrationPlan::Write(set_order(id, order, priority)))
+}
+
+fn create_entry(
+    disk: &str,
+    number: u16,
+    firmware_path: &str,
+    priority: Priority,
+    count: usize,
+) -> Command {
+    let mut command = Command::new("efibootmgr");
+    command.arg("--create");
+    if priority == Priority::Preserve {
+        command.args(["--index", &count.to_string()]);
+    }
+    command
+        .arg("--disk")
         .arg(Path::new("/dev").join(disk))
         .args([
             "--part",
@@ -552,7 +659,7 @@ fn limine_registration(
             "--loader",
             &format!("\\{}", firmware_path.replace('/', "\\")),
         ]);
-    Ok(Some(command))
+    command
 }
 
 fn efibootmgr(command: &mut Command) -> io::Result<()> {
@@ -912,6 +1019,130 @@ fn detect_installation(allow_missing_config: bool) -> io::Result<Detected> {
 mod tests {
     use super::*;
 
+    fn listed(order: &[u16]) -> io::Result<RegistrationPlan> {
+        Ok(RegistrationPlan::Listed {
+            id: 8,
+            order: order.to_vec(),
+        })
+    }
+
+    #[test]
+    fn install_promotes_existing_entry_without_reordering_other_options() {
+        let mut orders = [
+            vec![0, 1, 2, 3, 4, 5, 6, 7, 8],
+            vec![8, 0, 1, 2, 3, 4, 5, 6, 7],
+        ]
+        .into_iter();
+        let result = apply_registration(
+            Priority::First,
+            || listed(&orders.next().unwrap()),
+            |command| {
+                assert!(command.get_args().eq([
+                    "--bootorder",
+                    "0008,0000,0001,0002,0003,0004,0005,0006,0007"
+                ]));
+                Ok(())
+            },
+            || Ok(None),
+        )
+        .unwrap();
+        assert!(result.first && result.warnings.is_empty());
+        assert!(result.priority_command.is_none());
+    }
+
+    #[test]
+    fn creation_and_unlisted_reuse_follow_install_or_repair_priority() {
+        for (priority, expected) in [
+            (Priority::First, "0008,0000,0002"),
+            (Priority::Preserve, "0000,0002,0008"),
+        ] {
+            let command = create_entry("vda", 2, "EFI/limine/limine_x64.efi", priority, 2);
+            let mut args = command.get_args();
+            assert_eq!(args.next().unwrap(), "--create");
+            if priority == Priority::Preserve {
+                assert_eq!(args.next().unwrap(), "--index");
+                assert_eq!(args.next().unwrap(), "2");
+            }
+            assert_eq!(args.next().unwrap(), "--disk");
+            let Some(RegistrationPlan::Write(command)) =
+                existing_entry(&[0, 2], &[8].into(), priority)
+            else {
+                panic!("reuse unlisted entry")
+            };
+            assert!(command.get_args().eq(["--bootorder", expected]));
+        }
+    }
+
+    #[test]
+    fn retry_reuses_first_match_and_leaves_boot_next_alone() {
+        let result = apply_registration(
+            Priority::First,
+            || Ok(existing_entry(&[8, 0, 2], &[2, 8].into(), Priority::First).unwrap()),
+            |_| panic!("already first"),
+            || Ok(Some(0)),
+        )
+        .unwrap();
+        assert!(result.first);
+        assert!(result.warnings[0].contains("BootNext selects Boot0000"));
+        assert!(result.warnings[0].contains("sudo efibootmgr --bootnext 0008"));
+        assert!(result.priority_command.is_none());
+    }
+
+    #[test]
+    fn repair_preserves_user_order_and_unreadable_boot_next_is_advisory() {
+        let result = apply_registration(
+            Priority::Preserve,
+            || listed(&[2, 8]),
+            |_| panic!("repair must respect boot order"),
+            || Err(invalid("invalid BootNext")),
+        )
+        .unwrap();
+        assert!(!result.first);
+        assert!(
+            result
+                .warnings
+                .iter()
+                .any(|message| message.contains("invalid BootNext"))
+        );
+    }
+
+    #[test]
+    fn firmware_refusing_priority_keeps_registration_and_uses_latest_order_for_advice() {
+        for failed in [false, true] {
+            let mut orders = [vec![0, 8], vec![2, 8, 0xAB]].into_iter();
+            let result = apply_registration(
+                Priority::First,
+                || listed(&orders.next().unwrap()),
+                |_| {
+                    if failed {
+                        Err(invalid("read only"))
+                    } else {
+                        Ok(())
+                    }
+                },
+                || Ok(None),
+            )
+            .unwrap();
+            assert!(!result.first);
+            let command = "sudo efibootmgr --bootorder 0008,0002,00AB";
+            assert_eq!(result.priority_command.as_deref(), Some(command));
+            assert!(result.warnings[0].contains(command));
+            assert_eq!(result.warnings[0].contains("read only"), failed);
+        }
+    }
+
+    #[test]
+    fn missing_registration_after_write_remains_an_error() {
+        let error = apply_registration(
+            Priority::First,
+            || Ok(RegistrationPlan::Write(Command::new("efibootmgr"))),
+            |_| Ok(()),
+            || panic!("cannot check priority before registration"),
+        )
+        .unwrap_err();
+        assert!(error.to_string().contains("did not retain"));
+    }
+
     #[test]
     fn boot_order_skips_only_missing_variables() {
         let record = |name: &str| {
@@ -971,6 +1202,27 @@ mod tests {
         assert!(reject_smbios(&table(b"limine:config:/SMBIOS\0other\0\0")).is_err());
         assert!(reject_smbios(&table(b"other\0limine:config:/SMBIOS\0\0")).is_ok());
         assert!(reject_smbios(&table(b"limine:config:\0other\0\0")).is_ok());
+    }
+
+    #[test]
+    fn missing_efi_directory_explains_boot_mode_requirement() {
+        let directory = tempfile::tempdir().unwrap();
+        let efi = directory.path().join("efi");
+        let error = firmware_entries(&efi.join("efivars")).unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::NotFound);
+        assert!(error.to_string().contains(efi.to_str().unwrap()));
+        assert!(error.to_string().contains("requires UEFI"));
+        assert!(error.to_string().contains("legacy BIOS"));
+    }
+
+    #[test]
+    fn missing_firmware_directory_reports_path_and_mount_hint() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("efivars");
+        let error = firmware_entries(&path).unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::NotFound);
+        assert!(error.to_string().contains(path.to_str().unwrap()));
+        assert!(error.to_string().contains("efivarfs"));
     }
 
     #[test]

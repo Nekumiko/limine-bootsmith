@@ -49,7 +49,7 @@ kernel. Extra fallback initramfs images and UKI builds are opt-in.
 
 Install the [Bootsmith CLI](../README.md#getting-started), the Limine package
 and an initramfs generator (mkinitcpio, Booster or dracut). Have `efibootmgr`
-available if Bootsmith needs to create or activate a firmware entry. With
+available to create or prioritize a firmware entry. With
 Secure Boot enabled, prepare the [signing tools and keys](#secure-boot) first.
 You can manage this installation manually without the hooks package.
 
@@ -95,14 +95,28 @@ settings file to skip the corresponding scan.
 
 ### Firmware registration
 
-After publishing the loader and menu, Bootsmith reuses an active firmware entry
-already in `BootOrder` if it matches the ESP and loader path and has empty load
-options. Otherwise, Bootsmith uses `efibootmgr` to append a matching entry
-or create one at the end of the order. If registration is pending after
-publication, resolve the reported problem and rerun plain `install` with the
-same settings and destination. On an intact managed installation, this
-verifies the existing files and retries registration without rebuilding.
-Omit `--force` to preserve the menu.
+After publishing and verifying the loader and menu, `install` and the hooks
+bootstrap put Bootsmith first in UEFI `BootOrder`. Bootsmith reuses an active
+entry with the same ESP and loader path and empty load options, or creates one.
+Other entries keep their relative order. A first installation on a clean ESP
+during an update also takes priority. Routine updates and repairs respect later
+changes to the boot order. Running plain `install` again requests first place
+without rebuilding an intact managed installation.
+
+Bootsmith reads back the firmware settings. If registration succeeds but another
+entry remains first, the command succeeds with a warning and prints the exact
+`efibootmgr --bootorder` command for the observed entries. A one-time `BootNext`
+selection takes precedence and is left alone. Check `sudo efibootmgr -v` if
+the order has changed since the warning. JSON output reports the registered
+entry, priority and any suggested command under `result.firmware`.
+
+If Bootsmith cannot confirm registration after publication, the command exits
+nonzero. Resolve the reported problem and run the suggested retry command.
+For a first installation, `install` requests first place. For a loader repair,
+`install --preserve-boot-order` keeps existing priorities and appends the
+Bootsmith entry only if missing. Keep the same settings and destination and
+omit `--force` to preserve the menu. For a failed hooks installation, use the
+[bootstrap retry](../packaging/arch/README.md#retry-a-failed-bootstrap).
 
 ### Secure Boot
 
@@ -173,7 +187,8 @@ hooks installation, use the [bootstrap retry](../packaging/arch/README.md#retry-
 Use `maintenance recover` to finish a pending on-disk config and loader switch.
 Use `maintenance recover --restore-previous` if the pending switch has a usable
 previous pair. After recovering the files from an interrupted first install,
-rerun `install` to finish firmware registration.
+rerun `install` to finish firmware registration. After an interrupted loader
+repair, use `install --preserve-boot-order` to retain the current priority.
 
 Replacement saves the previous files in a unique directory under
 `.limine-bootsmith-replacements` beside the loader. While a switch is pending,

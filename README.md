@@ -16,7 +16,8 @@ Bootsmith is available in the Arch User Repository (AUR).
   the CLI. Install this alone to inspect a menu or manage updates manually.
 - [limine-bootsmith-hooks](https://aur.archlinux.org/packages/limine-bootsmith-hooks)
   adds automatic pacman updates and CachyOS Recovery callbacks. **Installing the
-  hooks can change your boot files immediately.** Read the
+  hooks can change your boot files immediately and put Bootsmith first in
+  UEFI boot order.** Read the
   [hook installation notes](packaging/arch/README.md) before switching providers.
 
 #### Build the CLI from source

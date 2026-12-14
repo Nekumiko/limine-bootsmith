@@ -9,6 +9,7 @@ achieve. The same problem can deserve different outcomes in different commands.
 | Invocation | Expected outcome |
 | --- | --- |
 | `check`, `list`, `show` | Find and explain the menu without changing it or requiring a working build environment. Make paths from `list` usable verbatim as selectors. |
+| `install` | Install and verify the loader and menu, register Bootsmith first in UEFI boot order, and preserve the relative order of other entries and any one-time boot choice. |
 | `update` | Bring installed kernels and the menu up to date. Repair missing managed files, preserve manual entries and the selected default where valid, and renew checksums and enrollment as needed. |
 | `rebuild linux-lts` | Rebuild that kernel and publish the changes needed to use it. Leave unrelated kernels alone. |
 | `refresh` | Refresh checksums and enrollment within the selected scope. Leave kernel builds and unrelated menu settings alone. |
@@ -51,6 +52,7 @@ achieve. The same problem can deserve different outcomes in different commands.
 | Optional discovery incomplete or old backup could not be pruned after a successful update | Keep uncertain files, summarize the issue once | Success with warning |
 | Explicit cleanup cannot remove an eligible backup | Report the affected path and reason | Nonzero, partial if other work succeeded |
 | One requested kernel fails while others publish safely | Name the failed kernel and say whether its previous entry was retained | Nonzero, partial |
+| Firmware confirms registration but keeps another entry first | Report the registered entry and the exact command to prioritize it | Success with warning |
 | Install writes files but cannot confirm firmware registration | Report both facts and the retry action | Nonzero, partial |
 | Wrong mount, ambiguous write target, or required signing unavailable | Block affected publication and explain how to resolve it | Nonzero, error |
 

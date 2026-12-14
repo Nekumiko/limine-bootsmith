@@ -207,7 +207,7 @@ impl EfiFallback {
         let Some(source) = &self.replacement else {
             return Ok(None);
         };
-        let image = fs::read(source)?;
+        let image = super::install::read_loader_source(source)?;
         let pe = EfiImage::parse(&image)?;
         let installed = EfiImage::parse(active)?;
         if pe.architecture != installed.architecture || enrolled_digest(&image)? != ZERO {
@@ -842,6 +842,19 @@ impl SwitchJournal {
 
     pub(super) fn is_initial(&self) -> bool {
         self.initial
+    }
+
+    pub(super) fn installation_kind(&self) -> Result<super::PendingInstallation, PublishError> {
+        let marker = self
+            .files
+            .iter()
+            .find(|file| file.role == Role::Installed)
+            .ok_or(PublishError::RecoveryIdentity)?;
+        Ok(if marker.old.is_some() {
+            super::PendingInstallation::Repair
+        } else {
+            super::PendingInstallation::First
+        })
     }
 
     pub(super) fn check_installation_binding(
@@ -1676,6 +1689,54 @@ mod tests {
     }
 
     #[test]
+    fn pending_switch_remembers_ownership_after_the_marker_is_visible() {
+        use super::super::PendingInstallation;
+        for kind in [PendingInstallation::First, PendingInstallation::Repair] {
+            let (_boot, lock, policy) = fixture();
+            fs::remove_file(lock.config_path()).unwrap();
+            fs::remove_file(&policy.primary).unwrap();
+            let marker = lock.directory.join(super::super::install::INSTALLED);
+            let record = super::super::InstalledLoader {
+                loader: "limine_x64.efi".into(),
+                target: "UEFI/x86-64/x86-64".into(),
+                enrolled: false,
+            };
+            if kind == PendingInstallation::Repair {
+                fs::write(&marker, toml::to_string(&record).unwrap()).unwrap();
+            }
+            let mut interrupt = |step, path: &Path| -> io::Result<()> {
+                if (step == PublishStep::JournalNamed && path == marker)
+                    || (kind == PendingInstallation::Repair && step == PublishStep::BinaryNamed)
+                {
+                    return Err(io::Error::other("interrupted with visible marker"));
+                }
+                Ok(())
+            };
+            assert!(
+                publish_initial(
+                    &lock,
+                    None,
+                    b"# menu\n",
+                    &policy.primary,
+                    &image(ZERO),
+                    &record,
+                    None,
+                    FallbackPlan::default(),
+                    &mut interrupt
+                )
+                .is_err()
+            );
+            assert!(lock.installed_loader().unwrap().is_some());
+            let journal =
+                SwitchJournal::parse(&lock.volume.text(&lock.journal_path()).unwrap()).unwrap();
+            assert_eq!(journal.installation_kind().unwrap(), kind);
+            lock.recover_initial_installation(&policy.primary, &mut NoObserver)
+                .unwrap()
+                .unwrap();
+        }
+    }
+
+    #[test]
     fn initial_installation_resumes_without_a_previous_loader_or_touching_the_shared_fallback() {
         for enrolled in [false, true] {
             let (boot, lock, policy) = fixture();
@@ -1810,6 +1871,12 @@ mod tests {
         assert_eq!(fs::read(&foreign).unwrap(), b"unrelated loader");
         fs::remove_file(&foreign).unwrap();
 
+        fs::remove_file(&image_source).unwrap();
+        let error = lock
+            .install_loader(install(), None, &menu, &[], context, 1, &mut NoObserver)
+            .unwrap_err();
+        assert!(error.to_string().contains(image_source.to_str().unwrap()));
+        fs::write(&image_source, image(ZERO)).unwrap();
         lock.install_loader(install(), None, &menu, &[], context, 1, &mut NoObserver)
             .unwrap();
         let other = boot.path().join("EFI/BOOT/BOOTX64.EFI");

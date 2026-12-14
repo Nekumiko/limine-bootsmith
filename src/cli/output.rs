@@ -179,10 +179,22 @@ impl ResultOutput {
         output.json_details = Some(JsonDetails::UpdatePreview(Box::new(preview)));
         output
     }
+    pub fn preview_firmware(&mut self, priority: super::firmware::Priority) {
+        self.human.push_str("\n  ");
+        self.human.push_str(priority.description());
+        self.data["installation"]["firmware"] = json!(priority.plan());
+    }
+
     fn for_format(mut self, json: bool) -> Outcome<Self> {
         if json && let Some(details) = self.json_details.take() {
             match details {
-                JsonDetails::UpdatePreview(preview) => self.data = preview.into_json()?,
+                JsonDetails::UpdatePreview(preview) => {
+                    let mut data = preview.into_json()?;
+                    if let Some(installation) = self.data.get_mut("installation") {
+                        data["installation"] = installation.take();
+                    }
+                    self.data = data;
+                }
                 JsonDetails::Publication { report, recovery } => {
                     self.data["publication"] =
                         json!(report.as_deref().map(report_value).transpose()?);
@@ -248,8 +260,8 @@ pub(super) fn write_output(
             } else if result.human.is_empty() {
                 Ok(())
             } else {
-                if result.publication_mark {
-                    let mark = limine_bootsmith::generators::status_mark(!result.partial);
+                if result.publication_mark && !result.partial {
+                    let mark = limine_bootsmith::generators::status_mark(true);
                     writeln!(output, "{mark} {}", result.human)
                 } else {
                     writeln!(output, "{}", result.human)
@@ -670,6 +682,17 @@ mod tests {
         });
         let result = ResultOutput::update_preview("Checked".into(), preview());
         assert_eq!(result.for_format(true).unwrap().data, expected);
+    }
+
+    #[test]
+    fn missing_menu_preview_reports_priority_without_a_loader_installation() {
+        let mut result = ResultOutput::update_preview("Checked".into(), preview());
+        result.preview_firmware(crate::cli::firmware::Priority::First);
+        assert!(result.human.contains("first in UEFI BootOrder"));
+        assert_eq!(
+            result.for_format(true).unwrap().data["installation"]["firmware"],
+            "prioritize"
+        );
     }
 
     #[test]

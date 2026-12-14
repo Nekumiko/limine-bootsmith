@@ -72,7 +72,7 @@ pub(super) struct Settings {
     #[serde(skip)]
     pub initial_installation: bool,
     #[serde(skip)]
-    pub pending_installation: bool,
+    pub pending_installation: Option<limine_bootsmith::deployment::PendingInstallation>,
     #[serde(skip)]
     pub owned_installation: bool,
     #[serde(skip)]
@@ -767,10 +767,14 @@ impl Settings {
             ))
             .into());
         }
-        let pending = has_journal
-            && limine_bootsmith::deployment::installation_pending(
+        self.pending_installation = if has_journal {
+            limine_bootsmith::deployment::pending_installation_kind(
                 &boot, &config, &loader, &identity,
-            )?;
+            )?
+        } else {
+            None
+        };
+        let pending = self.pending_installation.is_some();
         if recovery && !has_marker && !pending {
             return Ok(());
         }
@@ -841,7 +845,6 @@ impl Settings {
             return Err(io::Error::other("automatic installation requires x86-64 UEFI").into());
         }
 
-        self.pending_installation = pending;
         self.initial_installation =
             (replace || loader_missing || pending) && (bootstrap || explicit);
         self.boot = boot;
@@ -922,7 +925,10 @@ impl Settings {
         Ok(())
     }
 
-    pub fn register_installation(&self) -> Outcome<()> {
+    pub fn register_installation(
+        &self,
+        priority: firmware::Priority,
+    ) -> Outcome<firmware::Registration> {
         let boot = &self.boot;
         let binary = self.loader_path().expect("installation loader bound");
         let identity = self.esp.as_ref().expect("installation ESP bound");
@@ -936,16 +942,15 @@ impl Settings {
             .into());
         }
         self.verify_installed_pair()?;
-        firmware::register_limine(boot, binary, identity)?;
-        firmware::check_next_route(boot, binary, identity)?;
-        Ok(())
+        Ok(firmware::register_limine(boot, binary, identity, priority)?)
     }
 
-    pub fn check_installation_registration(&self) -> Outcome<()> {
+    pub fn check_installation_registration(&self, priority: firmware::Priority) -> Outcome<()> {
         Ok(firmware::check_limine_registration(
             &self.boot,
             self.loader_path().expect("installation loader bound"),
             self.esp.as_ref().expect("installation ESP bound"),
+            priority,
         )?)
     }
 
@@ -1014,7 +1019,7 @@ impl Settings {
     pub fn finish_initial_installation(&mut self, lock: &LockedConfig) -> Outcome<()> {
         self.bind_installed_loader(lock)?;
         self.initial_installation = false;
-        self.pending_installation = false;
+        self.pending_installation = None;
         self.owned_installation = true;
         Ok(())
     }
