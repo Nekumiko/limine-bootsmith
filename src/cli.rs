@@ -3,6 +3,8 @@ mod assets;
 mod boot_options;
 mod check;
 mod checksums;
+#[cfg(test)]
+mod default_tests;
 mod entries;
 mod firmware;
 mod globals;

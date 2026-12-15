@@ -1092,7 +1092,12 @@ fn run_hook_impl(
     }
     if prepared.is_some() || snapshot {
         let mut candidate = if prepared.is_some() {
-            finish_menu(plan.candidate(), plan.artifacts())?
+            if matches!(menu_policy.default_entry, DefaultPolicy::Select(_)) {
+                let menu = protect_default(plan.candidate().clone())?;
+                finish_menu(&menu, plan.artifacts())?
+            } else {
+                finish_menu(plan.candidate(), plan.artifacts())?
+            }
         } else {
             HookCandidate {
                 menu: plan.candidate().clone(),
@@ -1108,9 +1113,9 @@ fn run_hook_impl(
             match view.default_entry() {
                 DefaultEntry::Absent => {
                     let selection = rebuilt_default(&view, machine, &rebuilt_keys, |_| Ok(()))?;
-                    candidate.menu = set_default(&candidate.menu, context.scope, &selection)
-                        .map_err(|e| HookError::InvalidConfig(e.to_string()))?
-                        .document;
+                    let selected = set_default(&candidate.menu, context.scope, &selection)
+                        .map_err(|e| HookError::InvalidConfig(e.to_string()))?;
+                    candidate.menu = protect_default(selected.document)?;
                 }
                 DefaultEntry::Resolved { entry, .. } if !entry.is_directory() => {}
                 _ => {
@@ -1341,6 +1346,37 @@ fn verify_snapshot_entry<'a>(
         }
     }
     Ok(())
+}
+
+/// Keep newly inserted defaults outside the replaceable settings block.
+/// The semantic editor inserts globals immediately after the last option.
+pub fn protect_default(selected: Document) -> Result<Document, HookError> {
+    use crate::deployment::{MANAGED_GLOBALS_END, MANAGED_GLOBALS_START};
+    let text = selected.to_string();
+    let mut output = String::new();
+    let mut managed = false;
+    let mut selector = "";
+    for line in text.split_inclusive('\n') {
+        match line.trim_end() {
+            MANAGED_GLOBALS_START => managed = true,
+            MANAGED_GLOBALS_END => {
+                output.push_str(line);
+                output.push_str(selector);
+                managed = false;
+                continue;
+            }
+            _ if managed && line.trim_start().starts_with("default_entry:") => {
+                selector = line;
+                continue;
+            }
+            _ => {}
+        }
+        output.push_str(line);
+    }
+    if selector.is_empty() || managed {
+        return Ok(selected);
+    }
+    Document::parse(&output).map_err(|e| HookError::InvalidConfig(e.to_string()))
 }
 
 fn rebuilt_default<'a>(

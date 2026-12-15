@@ -323,6 +323,48 @@ fn local_output_builds_a_menu_and_artifacts_away_from_the_installed_boot() {
     assert!(misplaced.contains("//linux (fallback)\n    #@bootsmith entry linux/booster fallback\n    comment: Linux 6.1 · Booster\n"));
     assert_eq!(misplaced.matches("comment:").count(), 2);
     assert!(misplaced.contains("default_entry: Trial/linux"));
+    assert!(
+        misplaced.find("# End Bootsmith global options").unwrap()
+            < misplaced.find("default_entry:").unwrap()
+    );
+    for _ in 0..2 {
+        let repeated = run(&["update", "--json"]);
+        assert!(repeated.status.success(), "{repeated:?}");
+        assert_eq!(fs::read_to_string(&config_path).unwrap(), misplaced);
+        assert_eq!(json(&repeated)["result"]["changed"], false);
+    }
+    let settings_path = host.join("settings.toml");
+    let original = fs::read_to_string(&settings_path).unwrap();
+    let normal = "Trial/linux";
+    let fallback = "Trial/linux (fallback)";
+    let check_default = |expected: &str| {
+        let menu = fs::read_to_string(&config_path).unwrap();
+        let selectors: Vec<_> = menu
+            .lines()
+            .filter_map(|line| line.strip_prefix("default_entry: "))
+            .collect();
+        assert_eq!(selectors, [expected], "{menu}");
+    };
+    success(run(&["update", "--select-default", fallback]));
+    check_default(fallback);
+    for selected in [normal, fallback, normal] {
+        fs::write(
+            &settings_path,
+            original.replace("[limine]", &format!("[limine]\ndefault_entry='{selected}'")),
+        )
+        .unwrap();
+        success(run(&["update"]));
+        check_default(selected);
+    }
+    fs::write(&settings_path, original).unwrap();
+    success(run(&["update"]));
+    check_default(fallback);
+    success(run(&["update", "--clear-default"]));
+    assert!(
+        !fs::read_to_string(&config_path)
+            .unwrap()
+            .contains("default_entry:")
+    );
     // Exercise preservation of an explicitly removed default during later updates.
     misplaced = misplaced
         .split_inclusive('\n')

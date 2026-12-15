@@ -275,6 +275,9 @@ pub(super) fn edit(
     ) {
         result.candidate = protect_section(document, result.candidate)?;
     }
+    if matches!(view.default_entry(), DefaultEntry::Absent) {
+        result.candidate = limine_bootsmith::arch::protect_default(result.candidate)?;
+    }
     Ok(result)
 }
 
