@@ -1991,6 +1991,8 @@ printf 'initrd' > "$destination""#,
     assert!(old.exists() && temp_build.exists() && !repair.exists());
     fs::remove_file(root.join("fail")).unwrap();
     let published = ok(&["reset", "--prune"]);
+    let backups = boot.join("EFI/Bootsmith/.state/root/backups");
+    assert!(!backups.exists());
     let report = &published["publication"]["retention"];
     assert_eq!(report["builds"].as_array().unwrap().len(), 1, "{published}");
     assert!(report["reclaimed_bytes"].as_u64().unwrap() > 0);
@@ -2008,6 +2010,8 @@ printf 'initrd' > "$destination""#,
     let preview = ok(&["cleanup", "--all", "--dry-run"]);
     assert!(preview["would_change"].as_bool().unwrap());
     assert!(repair.exists());
+    assert_eq!(preview["backup_store"], backups.to_str().unwrap());
+    assert!(backups.join(".order.toml").is_file());
     let pin = preview["generations"][0].as_str().unwrap();
     fs::write(
         root.join("settings.toml"),
@@ -2015,6 +2019,7 @@ printf 'initrd' > "$destination""#,
     )
     .unwrap();
     let pinned = ok(&["cleanup", "--all", "--dry-run"]);
+    assert!(pinned["backup_store"].is_null());
     assert_eq!(pinned["generations"], serde_json::json!([]));
     assert_eq!(pinned["builds"], serde_json::json!([]));
     assert_eq!(pinned["artifacts"], serde_json::json!([]));
@@ -2028,13 +2033,14 @@ printf 'initrd' > "$destination""#,
     for key in [
         "artifacts",
         "generations",
+        "backup_store",
         "builds",
         "repair_backup",
         "reclaimed_bytes",
     ] {
         assert_eq!(preview[key], cleanup[key], "{key}");
     }
-    assert!(!repair.exists());
+    assert!(!repair.exists() && !backups.exists());
     assert_eq!(ok(&["cleanup", "--all"])["changed"], false);
     assert_eq!(fs::read_dir(&store).unwrap().count(), 2);
     let damaged = store.join("a".repeat(128));

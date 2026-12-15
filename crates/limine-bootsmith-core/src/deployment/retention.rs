@@ -193,6 +193,7 @@ pub struct PruneReport {
     pub stale_records: Vec<PathBuf>,
     pub blockers: Vec<String>,
     pub repair_backup: Option<PathBuf>,
+    pub backup_store: Option<PathBuf>,
     pub builds: Vec<PathBuf>,
     pub temporary: Vec<PathBuf>,
     pub reclaimed_bytes: u64,
@@ -201,6 +202,7 @@ pub struct PruneReport {
 impl PruneReport {
     pub fn changed(&self) -> bool {
         self.repair_backup.is_some()
+            || self.backup_store.is_some()
             || !self.builds.is_empty()
             || !self.temporary.is_empty()
             || !self.retired_pairs.is_empty()
@@ -538,7 +540,8 @@ impl LockedConfig {
             return Ok(report);
         }
 
-        let retiring = !report.retired_pairs.is_empty()
+        let retiring = report.backup_store.is_some()
+            || !report.retired_pairs.is_empty()
             || !report.assets.removed.is_empty()
             || !report.temporary.is_empty()
             || !report.builds.is_empty()
@@ -620,7 +623,20 @@ impl LockedConfig {
             )?;
             remove_tombstone(&self.volume, &tombstone, observer)?;
         }
-        if !report.retired_pairs.is_empty() || !paths.tombstones.is_empty() {
+        if let Some(store) = &report.backup_store {
+            let index = store.join(ORDER);
+            if self.volume.exists(&index)? {
+                delete_retired(&self.volume, &index, false, observer)?;
+                sync_directory(&self.volume, store, PublishStep::CleanupSynced, observer)?;
+            }
+            delete_retired(&self.volume, store, true, observer)?;
+            sync_directory(
+                &self.volume,
+                &self.state_dir(),
+                PublishStep::CleanupSynced,
+                observer,
+            )?;
+        } else if !report.retired_pairs.is_empty() || !paths.tombstones.is_empty() {
             let store = self.state_dir().join(BACKUPS);
             let mut order = BackupOrder::read(&self.volume, &store)?;
             let previous = order.generations.len();
@@ -1031,6 +1047,9 @@ impl RetentionScan<'_> {
         if paths.retention_gap.is_none() {
             report.temporary.clone_from(&paths.tombstones);
         }
+        if policy.is_full_cleanup() && coverage.gaps().is_empty() {
+            self.plan_backup_store(&coverage, &mut report)?;
+        }
         for pair in report.retired_pairs.iter().chain(&report.temporary) {
             let handle = self.volume.directory(pair)?;
             for child in fs::read_dir(descriptor_path(&handle))? {
@@ -1081,6 +1100,43 @@ impl RetentionScan<'_> {
             }
         }
         Ok((paths, inventory, coverage, report))
+    }
+
+    // Also handle retries after the final generation or index was removed.
+    fn plan_backup_store(
+        &self,
+        coverage: &ReferenceCoverage,
+        report: &mut PruneReport,
+    ) -> Result<(), PublishError> {
+        let store = self.volume.state(self.directory).join(BACKUPS);
+        let handle = match self.volume.directory(&store) {
+            Ok(handle) => handle,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
+            Err(error) => return Err(error.into()),
+        };
+        if coverage
+            .referenced_paths()
+            .any(|path| path.starts_with(&store))
+        {
+            return Ok(());
+        }
+        let retiring = report
+            .retired_pairs
+            .iter()
+            .chain(&report.temporary)
+            .collect::<BTreeSet<_>>();
+        let mut index_bytes = 0;
+        for entry in fs::read_dir(descriptor_path(&handle))? {
+            let name = entry?.file_name();
+            if name == ORDER {
+                index_bytes = self.volume.file(&store.join(ORDER))?.metadata()?.len();
+            } else if !retiring.contains(&store.join(name)) {
+                return Ok(());
+            }
+        }
+        report.reclaimed_bytes += index_bytes;
+        report.backup_store = Some(store);
+        Ok(())
     }
 
     fn retention_paths(&self, policy: &RetentionPolicy) -> Result<RetentionPaths, PublishError> {
@@ -1283,7 +1339,10 @@ impl RetentionScan<'_> {
             if immediate {
                 paths.predecessor = Some(directory.clone());
             }
-            if active || pinned || (immediate && policy.keep_previous > 0) {
+            if pinned
+                || (active && !policy.is_full_cleanup())
+                || (immediate && policy.keep_previous > 0)
+            {
                 paths.configs.push(config);
                 if let Some(binary) = binary {
                     paths.binaries.insert(directory, binary);

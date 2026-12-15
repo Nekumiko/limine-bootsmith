@@ -136,7 +136,7 @@ pub(super) enum Operation {
     Reset {
         #[arg(long, hide = true, conflicts_with = "dry_run")]
         apply: bool,
-        /// After publication, prune unpinned history and obsolete builds. Assumes the configured menu and volume inventory is complete.
+        /// After publication, remove obsolete builds and all unpinned backups, including backups of the live menu and loader. Assumes the configured menu and volume inventory is complete.
         #[arg(long)]
         prune: bool,
         /// Preview the reset without building or writing.
@@ -151,7 +151,7 @@ pub(super) enum Operation {
     },
     /// Remove expired backups and unused managed artifacts.
     Cleanup {
-        /// Prune all unpinned history and obsolete builds. Assumes the configured menu and volume inventory is complete.
+        /// Remove obsolete builds and all unpinned backups, including backups of the live menu and loader. Assumes the configured menu and volume inventory is complete.
         #[arg(long)]
         all: bool,
         /// Show what would be removed without writing.

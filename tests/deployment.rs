@@ -1826,7 +1826,45 @@ fn enrolled_retention(test: &TestEsp) {
     assert!(report.assets.removed.contains(&assets[2]));
     assert!(!assets[2].exists());
     assert!(assets[0].is_file() && assets[3].is_file());
-    assert!(pinned_path.unwrap().is_dir());
+    let pinned = pinned_path.unwrap();
+    assert!(pinned.is_dir());
+    assert!(
+        !lock
+            .prune(context, &policy, false, &mut NoObserver)
+            .unwrap()
+            .changed()
+    );
+    let store = pinned.parent().unwrap();
+    let live_config = fs::read(&test.config).unwrap();
+    let live_image = fs::read(&binary).unwrap();
+    policy.prune_all(test.modules.join("unused-store"), machine());
+    let preview = preview_prune(&test.esp, &test.config, context, &policy).unwrap();
+    assert_eq!(preview.retired_pairs.len(), 1);
+    let active = &preview.retired_pairs[0];
+    assert_eq!(fs::read(active.join("limine.conf")).unwrap(), live_config);
+    assert_eq!(fs::read(active.join("BOOTX64.EFI")).unwrap(), live_image);
+    assert!(preview.backup_store.is_none());
+    lock.prune(context, &policy, false, &mut NoObserver)
+        .unwrap();
+    assert!(!active.exists());
+    assert!(pinned.is_dir() && store.join(".order.toml").is_file());
+    policy.pinned_backups.clear();
+    let interrupted = lock.prune(context, &policy, false, &mut |step, path: &Path| {
+        if step == PublishStep::BeforeDeletion && path == store.join(".order.toml") {
+            return Err(io::Error::other("interrupted index removal"));
+        }
+        Ok(())
+    });
+    assert!(interrupted.is_err());
+    assert!(!pinned.exists() && store.join(".order.toml").is_file());
+    let report = lock
+        .prune(context, &policy, false, &mut NoObserver)
+        .unwrap();
+    assert_eq!(report.backup_store.as_deref(), Some(store));
+    assert!(!store.exists());
+    assert_eq!(fs::read(&test.config).unwrap(), live_config);
+    assert_eq!(fs::read(&binary).unwrap(), live_image);
+    assert!(assets[3].is_file());
     assert!(
         !lock
             .prune(context, &policy, false, &mut NoObserver)

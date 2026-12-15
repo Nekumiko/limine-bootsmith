@@ -342,7 +342,12 @@ and configure their volumes first. Both commands override `keep_previous` for on
   will be lost.** Pruning starts only after successful publication. With
   `--dry-run`, the final file list depends on builds that haven't run yet.
 
-Both commands remove unused managed boot files, unpinned previous generations,
+Both commands remove all unpinned backups, including the backup of the active
+menu and its enrolled EFI binary. The live menu and loader stay in place after
+pruning. When no other files remain, Bootsmith deletes `.order.toml` and the
+`backups/` directory. Later updates can create new backups.
+
+Both commands also remove unused managed boot files,
 the verified `before-repair.conf` copy, obsolete builds for this machine
 in `hook.producer_store`, and recognized abandoned staging directories.
 Bootsmith preserves pinned generations and files used by retained menus.

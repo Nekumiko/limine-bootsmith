@@ -533,7 +533,7 @@ fn publish_request(
             },
         )?;
         if operation.prune_all() {
-            preview.human.push_str("\n  After publication, remove the repair copy, unpinned history and unused managed files and builds. Exact candidates depend on the new menu.");
+            preview.human.push_str("\n  After publication, remove the repair copy, unused managed files and obsolete builds. Remove all unpinned backups, including backups of the live menu and loader. Exact candidates depend on the new menu.");
             preview.data["prune_after_publication"] = json!(true);
         }
         return Ok(preview);
@@ -879,6 +879,11 @@ fn cleanup_summary(report: &PruneReport, preview: bool) -> String {
             "backup",
             "backups",
         ),
+        (
+            usize::from(report.backup_store.is_some()),
+            "backup directory",
+            "backup directories",
+        ),
         (report.builds.len(), "build generation", "build generations"),
         (
             report.temporary.len(),
@@ -970,6 +975,7 @@ fn prune_output(
         for (label, paths) in [
             ("Managed artifacts", report.assets.removed.as_slice()),
             ("Backups", report.retired_pairs.as_slice()),
+            ("Backup directory and index", report.backup_store.as_slice()),
             ("Repair backup", report.repair_backup.as_slice()),
             ("Build generations", report.builds.as_slice()),
             ("Temporary directories", report.temporary.as_slice()),
