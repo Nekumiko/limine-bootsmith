@@ -219,7 +219,7 @@ On a host with user namespaces enabled, run the transaction test from this
 directory with the path to your built hooks package.
 
 ```sh
-./test-transaction /path/to/limine-bootsmith-hooks-0.3.0-1-x86_64.pkg.tar.zst
+./test-transaction /path/to/limine-bootsmith-hooks-0.3.1-1-x86_64.pkg.tar.zst
 ```
 
 The test runs pacman in a temporary root with a recording CLI and fixture

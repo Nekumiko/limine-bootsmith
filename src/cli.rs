@@ -1082,13 +1082,11 @@ fn preview_discovered_entries(
         &options.menu_update,
         &[],
     )?;
-    let mut candidate = finish_menu(
-        settings,
+    let menu = limine_bootsmith::arch::protect_selected_default(
         plan.candidate(),
-        current,
-        configured,
-        plan.artifacts(),
+        &options.menu_update.default_entry,
     )?;
+    let mut candidate = finish_menu(settings, &menu, current, configured, plan.artifacts())?;
     let artifacts = plan
         .artifacts()
         .iter()

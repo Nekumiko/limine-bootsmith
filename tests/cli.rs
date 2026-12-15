@@ -15,6 +15,57 @@ fn settings(boot: &Path) -> String {
 }
 
 #[test]
+fn selected_defaults_match_preview_and_replace_displaced_defaults() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+    let output = root.join("output");
+    let config = output.join("boot/limine.conf");
+    fs::create_dir_all(config.parent().unwrap()).unwrap();
+    fs::create_dir(root.join("modules")).unwrap();
+    let pacman = root.join("pacman");
+    fs::write(&pacman, "#!/bin/sh\nexit 0\n").unwrap();
+    fs::set_permissions(&pacman, fs::Permissions::from_mode(0o755)).unwrap();
+    fs::write(root.join("vmlinuz"), b"kernel").unwrap();
+    let settings = root.join("settings.toml");
+    let base = "[hook]\nmodules = 'modules'\n[entries.alpha]\nkernel = 'vmlinuz'\ntitle = 'Alpha'\n\
+                [entries.beta]\nkernel = 'vmlinuz'\ntitle = 'Beta'\n[limine]\ntimeout = 5\n";
+    let update = |args: &[&str]| {
+        command(root)
+            .current_dir(root)
+            .env("LIMINE_BOOTSMITH_OUTPUT_DIR", &output)
+            .env("PATH", root)
+            .arg("update")
+            .args(args)
+            .output()
+            .unwrap()
+    };
+    let check_selection = |selected: &str| {
+        let preview = update(&["--select-default", selected, "--dry-run", "--json"]);
+        assert!(preview.status.success(), "{preview:?}");
+        let preview = json(&preview);
+        let candidate = preview["result"]["candidate_config"].as_str().unwrap();
+        success(update(&["--select-default", selected]));
+        let menu = fs::read_to_string(&config).unwrap();
+        assert_eq!(candidate, menu);
+        assert_eq!(menu.matches("default_entry:").count(), 1, "{menu}");
+        assert!(menu.contains(&format!("default_entry: {selected}\n")));
+        success(update(&[]));
+        assert_eq!(fs::read_to_string(&config).unwrap(), menu);
+    };
+
+    fs::write(&settings, base).unwrap();
+    success(update(&[]));
+    check_selection("Alpha");
+
+    fs::write(&settings, format!("{base}default_entry = 'Beta'\n")).unwrap();
+    success(update(&[]));
+    fs::write(&settings, base).unwrap();
+    check_selection("Beta");
+}
+
+#[test]
 fn configured_entries_publish_in_order_and_keep_referenced_files_unmanaged() {
     use std::os::unix::fs::PermissionsExt;
 

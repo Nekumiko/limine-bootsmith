@@ -1,5 +1,6 @@
 //! Arch libalpm and mkinitcpio adapter for updating managed boot entries.
 
+use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::fs;
@@ -1092,12 +1093,8 @@ fn run_hook_impl(
     }
     if prepared.is_some() || snapshot {
         let mut candidate = if prepared.is_some() {
-            if matches!(menu_policy.default_entry, DefaultPolicy::Select(_)) {
-                let menu = protect_default(plan.candidate().clone())?;
-                finish_menu(&menu, plan.artifacts())?
-            } else {
-                finish_menu(plan.candidate(), plan.artifacts())?
-            }
+            let menu = protect_selected_default(plan.candidate(), &menu_policy.default_entry)?;
+            finish_menu(&menu, plan.artifacts())?
         } else {
             HookCandidate {
                 menu: plan.candidate().clone(),
@@ -1348,10 +1345,22 @@ fn verify_snapshot_entry<'a>(
     Ok(())
 }
 
+/// Preserve explicit selections when previewing or publishing regenerated settings.
+pub fn protect_selected_default<'a>(
+    menu: &'a Document,
+    policy: &DefaultPolicy,
+) -> Result<Cow<'a, Document>, HookError> {
+    if matches!(policy, DefaultPolicy::Select(_)) {
+        Ok(Cow::Owned(protect_default(menu.clone())?))
+    } else {
+        Ok(Cow::Borrowed(menu))
+    }
+}
+
 /// Keep newly inserted defaults outside the replaceable settings block.
 /// The semantic editor inserts globals immediately after the last option.
 pub fn protect_default(selected: Document) -> Result<Document, HookError> {
-    use crate::deployment::{MANAGED_GLOBALS_END, MANAGED_GLOBALS_START};
+    use crate::deployment::{DISPLACED_GLOBAL, MANAGED_GLOBALS_END, MANAGED_GLOBALS_START};
     let text = selected.to_string();
     let mut output = String::new();
     let mut managed = false;
@@ -1367,6 +1376,13 @@ pub fn protect_default(selected: Document) -> Result<Document, HookError> {
             }
             _ if managed && line.trim_start().starts_with("default_entry:") => {
                 selector = line;
+                continue;
+            }
+            // Moving the selection out of the block supersedes the saved manual default.
+            _ if line
+                .strip_prefix(DISPLACED_GLOBAL)
+                .is_some_and(|saved| saved.starts_with("default_entry ")) =>
+            {
                 continue;
             }
             _ => {}
