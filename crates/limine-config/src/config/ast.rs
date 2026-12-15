@@ -107,6 +107,12 @@ impl Entry {
         self.options().filter(move |option| option.has_name(name))
     }
 
+    /// Source annotations written as `#@...` in this entry's own body.
+    /// They stay with the entry when it moves, including at the end of a file.
+    pub fn annotations(&self) -> impl Iterator<Item = Comment> + use<> {
+        support::children(self.syntax()).filter(Comment::is_annotation)
+    }
+
     pub fn is_directory(&self) -> bool {
         self.entries().next().is_some()
     }
@@ -231,6 +237,10 @@ pub enum TemplatePart {
 }
 
 impl Comment {
+    pub fn is_annotation(&self) -> bool {
+        self.text().text().char_at(0.into()) == Some('@')
+    }
+
     /// The text after the comment marker, including its original spacing.
     pub fn text(&self) -> Template {
         required(self.syntax())

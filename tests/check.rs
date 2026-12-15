@@ -165,7 +165,8 @@ fn active_reads_guard_the_active_directory_and_leave_state_untouched() {
     fs::create_dir(&boot).unwrap();
     fs::create_dir(&aliases).unwrap();
     let active = boot.join("limine.conf");
-    let journal = boot.join(".limine-bootsmith.enrollment");
+    fs::create_dir_all(boot.join("EFI/Bootsmith/.state/root")).unwrap();
+    let journal = boot.join("EFI/Bootsmith/.state/root/pending.toml");
     fs::write(&active, CLEAN).unwrap();
     fs::write(&journal, "pending fixture").unwrap();
     let copy = boot.join("copy.conf");
@@ -223,7 +224,13 @@ fn active_reads_guard_the_active_directory_and_leave_state_untouched() {
         serde_json::json!([EFI, BIOS])
     );
     assert_eq!(fs::read_to_string(active).unwrap(), CLEAN);
-    assert_eq!(fs::read_dir(boot).unwrap().count(), 2);
+    assert_eq!(
+        fs::read_dir(boot.join("EFI/Bootsmith/.state/root"))
+            .unwrap()
+            .count(),
+        0
+    );
+    assert_eq!(fs::read_dir(boot).unwrap().count(), 3);
 }
 
 #[test]

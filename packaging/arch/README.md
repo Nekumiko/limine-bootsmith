@@ -43,7 +43,9 @@ The hooks read the default settings file at
 enabling them. For layouts that require explicit bindings, use the commented
 ESP example in [settings.toml.example](settings.toml.example) and include every
 firmware/CPU/loader target that uses the config. Both CLI and hook writes take
-the same `.limine-bootsmith.lock` in the boot volume root. Generator output is
+the same `EFI/Bootsmith/.state/lock` on the boot volume. Use
+`sudo limine-bootsmith storage --details` to inspect [managed payloads](../../docs/guide.md#boot-storage).
+Generator output is
 labeled with the generator, kernel, and build variant.
 
 ## How pacman updates work
@@ -87,12 +89,41 @@ and declare conflicts with competing deployment providers.
 
 ## Kernel and menu settings
 
+By default the CLI and hooks build each installed kernel with every supported
+executable on `PATH`, in the order mkinitcpio, Booster, dracut. Each generator
+gets its own menu entry. At least one generator is required for a build.
+Menu-only operations can run without one.
+
+In `/etc/limine-bootsmith/settings.toml`, set `hook.generator` to a name or
+an ordered list of distinct names. A kernel's `generator` replaces the global
+selection for that package base. The CLI flag `--generator` overrides both
+settings for that run. The following example builds linux-lts with Booster
+alone and other kernels with dracut and mkinitcpio.
+
+```toml
+[hook]
+generator = ["dracut", "mkinitcpio"]
+fallback = ["linux-lts"]
+
+[kernels.linux-lts]
+generator = "booster"
+cmdline.append = "quiet"
+```
+
+Set `fallback = true` for every kernel, `false` for none (the default), or
+list the package bases that need fallback images. Generator-specific command
+line rules such as `[kernels.linux.generators.dracut]` customize a build
+without enabling it. Set `config` in `[hook.mkinitcpio]`, `[hook.booster]`
+or `[hook.dracut]` to pass a configuration file to that generator.
+
+Use `menu.kernel_order = ["linux-lts", "linux"]` to prioritize package bases.
+For glob matching against full kernel IDs, use
+`menu.kernel_order = { patterns = ["linux-lts.*", "*"] }`.
+
 To adopt uniquely matching legacy groups and entries in an existing menu,
 run `sudo limine-bootsmith update --reuse-matching-entries`. If it reports ambiguous matches, resolve
 them before retrying. `--dry-run` previews the build inputs. Bootsmith matches
 the rebuilt kernel entries to the old menu when applying the update.
-If the existing managed kernel entries lack generator metadata, set
-`hook.legacy_generator` to the generator that built them, such as `mkinitcpio`.
 
 The host kernel store holds completed `entries.toml` manifests and their
 artifacts for replay with `deploy`. Set `hook.producer_store` to move it from
@@ -103,8 +134,11 @@ Set `hook.cmdline` to override `/etc/kernel/cmdline`. Bootsmith removes
 `initrd=` arguments from the command line and uses their unique paths after
 `hook.early_initrds` and before the generated initramfs. UKIs embed the early
 images in that order. A `[hook.uki]` table requires UEFI targets with the same
-CPU and EFI loader architectures. Choose one command-line source from
-`system_cmdline`, `cmdline_file`, or `hook.cmdline`.
+CPU and EFI loader architectures. By default UKIs inherit the shared
+command line. To require a specific file, set `hook.uki.cmdline = true`
+for `/etc/kernel/cmdline` or supply a file path. Relative paths resolve from
+the settings directory. Omit the UKI setting or set it to `false` to use
+the shared source, including any `hook.cmdline` override.
 
 ## CachyOS Recovery
 
@@ -179,31 +213,25 @@ for Bootsmith and the [GPL-2.0-only license](../../LICENSES/GPL-2.0-only.txt)
 and [third-party notices](../../THIRD_PARTY_NOTICES.md) for the adapted
 mkinitcpio hook.
 
-## Verification on 2026-12-14
+## Verifying the hooks package
 
-To test an externally built hooks package, run
-`./test-transaction /path/to/limine-bootsmith-hooks-0.2.1-1-x86_64.pkg.tar.zst`
-from this directory on a host with user namespaces enabled. This test uses
-pacman inside a temporary root with a recording CLI and fixture packages.
-The combined transaction ran the 90 hook, Recovery installation and the 96
-hook in order. It called bootstrap once and did not repeat it on reinstall.
+On a host with user namespaces enabled, run the transaction test from this
+directory with the path to your built hooks package.
 
-The host had pacman 7.1.0.r9.g54d9411-6, Limine 12.11.3-1,
-mkinitcpio 42.2-1, Booster 0.13-1, systemd-ukify 262.2-1,
-sbsigntools 0.9.5-5.1 and cachyos-recovery 2026.11.29-1.
-Formatting, strict workspace Clippy and 203 workspace tests passed. Six tests
-were ignored by default. Separate runs passed the covering mount test, signed
-Limine digest test and real mkinitcpio and Booster UKI signing test.
-Booster could not read the host crypttab during the disposable test.
+```sh
+./test-transaction /path/to/limine-bootsmith-hooks-0.3.0-1-x86_64.pkg.tar.zst
+```
 
-Local output with absent settings and with empty settings produced identical
-entry lists for three installed kernels. The selected default was
-`CachyOS/linux-cachyos`, followed in menu order by the LTS and custom kernels.
-Semantic checks reported zero warnings and errors. Update previews succeeded.
-Failure injection tested finish and restore at every observed switch step in
-a temporary directory.
+The test runs pacman in a temporary root with a recording CLI and fixture
+packages. It checks that the 90 hook runs before Recovery installation and
+the 96 hook runs afterward. Bootstrap should run once on first installation
+and stay inactive on reinstall.
 
-No VM firmware was available. Before release, test real FAT publication and
-power loss, firmware boot selection, both Secure Boot states, key changes,
-Windows and Recovery, booting each kernel and restoring a snapshot. Exercise
-kernel upgrades and removals and verify booting the restored legacy menu.
+To verify default settings, compare local output with no settings file and
+with an empty one. Both runs should produce the same menu entries and select
+the same default. Check the generated menu and preview an update.
+
+Before release, test real FAT publication and power loss, firmware boot
+selection, both Secure Boot states, key changes, Windows and Recovery.
+Boot each kernel, exercise upgrades and removals, then restore a snapshot
+and verify that the restored menu boots.

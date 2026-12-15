@@ -71,8 +71,8 @@ fn producer_replay_keeps_local_early_initrd_references_in_order() {
     let plan = plan_manifests(&before, &scope, &[manifest], &MenuUpdatePolicy::default()).unwrap();
     assert_eq!(plan.artifacts().len(), 3);
     let menu = plan.candidate().to_string();
-    assert!(menu.find(&reference).unwrap() < menu.find("Files/initrd-").unwrap());
-    assert!(menu.find("Files/initrd-").unwrap() < menu.rfind("/initramfs-").unwrap());
+    assert!(menu.find(&reference).unwrap() < menu.find("configured/initrd/").unwrap());
+    assert!(menu.find("configured/initrd/").unwrap() < menu.rfind("/initramfs/").unwrap());
     let options = || ManifestPublication {
         context: DeploymentContext {
             scope: &scope,
@@ -381,4 +381,106 @@ boot = {{ type = "{kind}", image = {{ path = "image.bin", digest = "{fingerprint
             assert_eq!(fs::read(&config_path).unwrap(), b"# current\n");
         }
     }
+}
+
+#[test]
+fn three_kernels_share_microcode_and_count_each_payload_once() {
+    use limine_bootsmith_core::manifest::plan_manifests_for_update;
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+    let boot = root.join("esp");
+    fs::create_dir(&boot).unwrap();
+    let config = write(&boot.join("limine.conf"), b"# active\n");
+    let target: BootTarget = "UEFI/x86-64/x86-64".parse().unwrap();
+    let scope = ValidationScope::Single(target);
+    let coord = DiskCoordinate::new(false, 1, 1).unwrap();
+    let mut resolver = DiskResolver::new();
+    resolver
+        .add_target(
+            target,
+            BootMedium::Disk {
+                config: coord,
+                boot: coord,
+            },
+            [LocalVolume::new(coord, &boot).unwrap()],
+        )
+        .unwrap();
+    let context = DeploymentContext {
+        scope: &scope,
+        resolver: &resolver,
+    };
+    let microcode = write(&root.join("amd-ucode.img"), &[5; 4096]);
+    let group = ManagedGroup::new(ARCH.parse().unwrap(), EntryTitle::new("Test").unwrap()).unwrap();
+    let store = ProducerStore::new(&root.join("builds")).unwrap();
+    let mut entries = Vec::new();
+    for (i, name) in ["linux", "linux-lts", "linux-custom"]
+        .into_iter()
+        .enumerate()
+    {
+        let kernel = write(&root.join(name), &[i as u8; 2048]);
+        let key = KernelKey::new(name.parse().unwrap(), BootVariant::Normal)
+            .with_generator("booster")
+            .unwrap();
+        let first = write(&root.join(format!("{name}.early")), &[10 + i as u8; 512]);
+        let built = write(&root.join(format!("{name}.built")), &[20 + i as u8; 1024]);
+        entries.push(ProducedEntry::new(
+            key,
+            EntryTitle::new(name).unwrap(),
+            &[target],
+            ProducedBoot::LinuxWithInitrds {
+                kernel,
+                initrds: vec![
+                    ProducedInitrd::Early(microcode.clone()),
+                    ProducedInitrd::Early(first),
+                    ProducedInitrd::Artifact(built),
+                ],
+                command_line: None,
+            },
+        ));
+    }
+    let manifests = [store.persist(&group, &entries, &[]).unwrap()];
+    let lock = LockedConfig::acquire(&boot, &config).unwrap();
+    let before = lock.read().unwrap();
+    let plan = plan_manifests_for_update(
+        &lock,
+        &before,
+        &scope,
+        &manifests,
+        &MenuUpdatePolicy::default(),
+        &[],
+        &[],
+    )
+    .unwrap();
+    let deployed = plan
+        .apply(
+            &lock,
+            &before,
+            ManifestPublication {
+                context,
+                mode: PublicationMode::Plain,
+                minimum_free_bytes: 1,
+            },
+            &mut NoObserver,
+        )
+        .unwrap();
+    assert_eq!(deployed.report.published.len(), 10);
+    assert_eq!(
+        fs::read_dir(boot.join("EFI/Bootsmith/shared/amd-ucode"))
+            .unwrap()
+            .count(),
+        1
+    );
+    let report = storage(&boot, &config, context, &RetentionPolicy::default()).unwrap();
+    assert_eq!(report.active, 3 * (2048 + 512 + 1024) + 4096);
+    assert_eq!(report.total, 14848);
+    assert_eq!(report.shared_files, 1);
+    assert_eq!(
+        report
+            .files
+            .iter()
+            .find(|f| f.consumers.len() == 3)
+            .unwrap()
+            .bytes,
+        4096
+    );
 }

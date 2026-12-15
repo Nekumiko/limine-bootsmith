@@ -26,7 +26,6 @@ pub(super) struct UpdatePreview<P = PathBuf> {
     pub config: P,
     pub loader: Option<P>,
     pub targets: Vec<String>,
-    pub generator: Option<String>,
     pub generators: Vec<String>,
     pub producer_store: P,
     pub command_line: Option<String>,
@@ -78,7 +77,6 @@ impl UpdatePreview {
             config: path(self.config)?,
             loader: self.loader.map(path).transpose()?,
             targets: self.targets,
-            generator: self.generator,
             generators: self.generators,
             producer_store: path(self.producer_store)?,
             command_line: self.command_line,
@@ -146,6 +144,11 @@ fn prune_data(report: &PruneReport) -> Outcome<Value> {
         "generations": path_values(&report.retired_pairs)?,
         "retained": retained,
         "stale_records": path_values(&report.stale_records)?,
+        "repair_backup": report.repair_backup.as_deref().map(json_path).transpose()?,
+        "builds": path_values(&report.builds)?,
+        "temporary": path_values(&report.temporary)?,
+        "reclaimed_bytes": report.reclaimed_bytes,
+        "blockers": report.blockers,
     }))
 }
 
@@ -190,6 +193,9 @@ impl ResultOutput {
             match details {
                 JsonDetails::UpdatePreview(preview) => {
                     let mut data = preview.into_json()?;
+                    if let Some(prune) = self.data.get_mut("prune_after_publication") {
+                        data["prune_after_publication"] = prune.take();
+                    }
                     if let Some(installation) = self.data.get_mut("installation") {
                         data["installation"] = installation.take();
                     }
@@ -638,7 +644,6 @@ mod tests {
             config: "/boot/limine.conf".into(),
             loader: Some("/boot/limine_x64.efi".into()),
             targets: vec!["UEFI/x86-64/x86-64".into()],
-            generator: None,
             generators: vec!["booster".into()],
             producer_store: "/var/lib/bootsmith".into(),
             command_line: None,
@@ -665,7 +670,6 @@ mod tests {
             "config": "/boot/limine.conf",
             "loader": "/boot/limine_x64.efi",
             "targets": ["UEFI/x86-64/x86-64"],
-            "generator": null,
             "generators": ["booster"],
             "producer_store": "/var/lib/bootsmith",
             "command_line": null,

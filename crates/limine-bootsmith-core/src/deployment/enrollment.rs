@@ -15,7 +15,7 @@ use crate::config::{DiagnosticKind, Document};
 use serde::{Deserialize, Serialize};
 
 const MARKER: &[u8] = b"++CONFIG_B2SUM_SIGNATURE++";
-pub(super) const BACKUPS: &str = ".limine-bootsmith-backups";
+pub(super) use super::layout::BACKUPS;
 const ZERO: Blake2bDigest = Blake2bDigest::from_bytes([0; 64]);
 
 /// Receives a temporary EFI executable and the exact serialized config hash.
@@ -155,9 +155,8 @@ impl Pair {
         }
     }
 
-    pub(super) fn directory(self, parent: &Path) -> PathBuf {
-        let hash = hash_bytes(format!("{}{}", self.config, self.binary).as_bytes()).to_string();
-        parent.join(BACKUPS).join(&hash[..32])
+    pub(super) fn digest(self) -> Blake2bDigest {
+        hash_bytes(format!("{}{}", self.config, self.binary).as_bytes())
     }
 }
 
@@ -186,6 +185,8 @@ struct Journal {
     binary: PathBuf,
     old: Pair,
     new: Pair,
+    old_backup: PathBuf,
+    new_backup: PathBuf,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     observed: Option<ObservedPair>,
     #[serde(
@@ -225,6 +226,14 @@ impl Journal {
                 .into(),
             old,
             new,
+            old_backup: lock
+                .volume
+                .relative(&lock.backup_path(old.digest(), false, false)?)?
+                .into(),
+            new_backup: lock
+                .volume
+                .relative(&lock.backup_path(new.digest(), false, false)?)?
+                .into(),
             observed: None,
             generation,
         })
@@ -286,6 +295,13 @@ impl Journal {
         {
             return Err(PublishError::RecoveryIdentity);
         }
+        for (pair, path) in [(self.old, &self.old_backup), (self.new, &self.new_backup)] {
+            if !relative(path)
+                || lock.boot.join(path) != lock.backup_path(pair.digest(), false, false)?
+            {
+                return Err(PublishError::RecoveryIdentity);
+            }
+        }
         let binary = lock.boot.join(&self.binary);
         lock.enrollment_filename(&binary)?;
         lock.volume.file(&binary)?;
@@ -306,21 +322,20 @@ pub(super) struct RollbackRecord {
 }
 
 impl RollbackRecord {
-    pub(super) const NAME: &str = ".limine-bootsmith.rollback.toml";
+    pub(super) const NAME: &str = "rollback.toml";
 
     pub(super) fn predecessor(
         &self,
-        directory: &Path,
         binary: &str,
         config_hash: Blake2bDigest,
         binary_hash: Blake2bDigest,
-    ) -> Option<PathBuf> {
+    ) -> Option<Blake2bDigest> {
         (self.version == 2
             && self.binary == binary
             && self.active.config == config_hash
             && self.active.binary == binary_hash
             && self.active != self.predecessor)
-            .then(|| self.predecessor.directory(directory))
+            .then(|| self.predecessor.digest())
     }
 }
 
@@ -684,7 +699,7 @@ impl LockedConfig {
         binary: &Path,
     ) -> Result<(PathBuf, Vec<u8>, Blake2bDigest), PublishError> {
         let filename = self.enrollment_filename(binary)?;
-        let marker = self.directory.join(".limine-bootsmith.enrolled");
+        let marker = self.state_dir().join(super::install::ENROLLED);
         if self.volume.exists(&marker)? && self.volume.text(&marker)? != filename {
             return Err(PublishError::RecoveryIdentity);
         }
@@ -768,7 +783,7 @@ impl LockedConfig {
         filename: &str,
         permit_unenrolled: bool,
     ) -> Result<VerifiedPair, PublishError> {
-        let directory = pair.directory(&self.directory);
+        let directory = self.backup_path(pair.digest(), false, false)?;
         let config = self.volume.read(&directory.join("limine.conf"))?;
         let binary = self.volume.read(&directory.join(filename))?;
         let enrolled = enrolled_digest(&binary)?;
@@ -787,9 +802,7 @@ impl LockedConfig {
             if directory
                 .file_name()
                 .and_then(|name| name.to_str())
-                .is_none_or(|name| {
-                    name.len() != 32 || !name.bytes().all(|byte| byte.is_ascii_hexdigit())
-                })
+                .is_none_or(|name| super::layout::prefix(name).is_none())
             {
                 continue;
             }
@@ -797,7 +810,7 @@ impl LockedConfig {
                 let config = self.volume.read(&directory.join("limine.conf"))?;
                 let binary = self.volume.read(&directory.join(filename))?;
                 let pair = Pair::new(&config, &binary);
-                if pair.directory(&self.directory) != directory
+                if self.backup_path(pair.digest(), false, false)? != directory
                     || enrolled_digest(&binary)? != pair.config
                 {
                     return Err(PublishError::InvalidEnrollment);
@@ -825,11 +838,11 @@ impl LockedConfig {
                     directory
                         .file_name()
                         .and_then(|name| name.to_str())
-                        .is_some_and(|name| name.starts_with("plain-"))
+                        .is_some_and(|name| super::layout::prefix(name).is_some())
                 })
                 .filter_map(|(_, directory)| {
                     let bytes = self.volume.read(&directory.join("limine.conf")).ok()?;
-                    if super::retention::plain_backup_path(&self.directory, &bytes) != directory {
+                    if self.backup_path(hash_bytes(&bytes), true, false).ok()? != directory {
                         return None;
                     }
                     Document::parse(std::str::from_utf8(&bytes).ok()?).ok()
@@ -858,7 +871,7 @@ impl LockedConfig {
         binary: &[u8],
         observer: &mut impl PublishObserver,
     ) -> Result<(), PublishError> {
-        let directory = pair.directory(&self.directory);
+        let directory = self.backup_path(pair.digest(), false, true)?;
         let store = directory.parent().expect("pair store");
         create_directories(&self.volume, store, observer)?;
         match self.volume.directory(&directory) {
@@ -873,7 +886,7 @@ impl LockedConfig {
                     self.volume.file(&path)?.sync_all()?;
                 }
                 sync_directory(&self.volume, store, PublishStep::RollbackSynced, observer)?;
-                return self.remember_backup(&directory, observer);
+                return self.remember_backup(&directory, pair.digest(), false, observer);
             }
             Err(error) if error.kind() == io::ErrorKind::NotFound => {}
             Err(error) => return Err(error.into()),
@@ -895,11 +908,12 @@ impl LockedConfig {
                 observer,
             )?;
         }
+        self.remember_backup(&directory, pair.digest(), false, observer)?;
         self.volume.rename_noreplace(&staging, &directory)?;
         let _ = temp.keep();
         super::publish::observe(PublishStep::RollbackNamed, &directory, observer)?;
         sync_directory(&self.volume, store, PublishStep::RollbackSynced, observer)?;
-        self.remember_backup(&directory, observer)
+        self.remember_backup(&directory, pair.digest(), false, observer)
     }
 }
 
@@ -915,7 +929,7 @@ impl ValidatedConfig<'_> {
     ) -> Result<PublishReport, PublishError> {
         let lock = self.lock;
         let filename = lock.enrollment_filename(&self.binary)?;
-        let marker = lock.directory.join(".limine-bootsmith.enrolled");
+        let marker = lock.state_dir().join(super::install::ENROLLED);
         let marked = lock.volume.exists(&marker)?;
         let unchanged = self.before.bytes == Some(self.updated.as_bytes())
             && self.old_digest == hash_bytes(self.updated.as_bytes())
@@ -1228,18 +1242,17 @@ impl JournaledPublication<'_> {
         lock.volume.unlink(&lock.journal_path(), false)?;
         sync_directory(
             &lock.volume,
-            &lock.directory,
+            &lock.state_dir(),
             PublishStep::JournalCleared,
             observer,
         )?;
         lock.verify_volume()?;
+        let previous = lock.backup_path(rollback.digest(), false, false)?;
         Ok(PublishReport {
             config_changed,
             binary_changed,
-            rollback_image: (rollback != pair)
-                .then(|| rollback.directory(&lock.directory).join(filename)),
-            rollback_config: (rollback != pair)
-                .then(|| rollback.directory(&lock.directory).join("limine.conf")),
+            rollback_image: (rollback != pair).then(|| previous.join(filename)),
+            rollback_config: (rollback != pair).then(|| previous.join("limine.conf")),
             warnings: bundle.warnings,
             notes: bundle.notes,
             ..PublishReport::default()
@@ -1273,7 +1286,7 @@ pub(super) fn record_rollback(
         let text = toml::to_string(&record).map_err(io::Error::other)?;
         write_atomic(
             &lock.volume,
-            &lock.directory.join(RollbackRecord::NAME),
+            &lock.state_dir().join(RollbackRecord::NAME),
             text.as_bytes(),
             None,
             [
@@ -1284,7 +1297,7 @@ pub(super) fn record_rollback(
             observer,
         )?;
     }
-    let directory = predecessor.directory(&lock.directory);
+    let directory = lock.backup_path(predecessor.digest(), false, false)?;
     Ok((directory.join("limine.conf"), directory.join(filename)))
 }
 
@@ -1307,9 +1320,11 @@ pub(super) fn enrollment_filename<'a>(
         .file_name()
         .and_then(|name| name.to_str())
         .unwrap_or("");
-    let path_fits = directory.strip_prefix(boot).is_ok_and(|path| {
-        path.as_os_str().len() + BACKUPS.len() + 2 + 32 + "/limine.conf".len() < 128
-    });
+    let path_fits = super::layout::state(boot, directory)
+        .join(BACKUPS)
+        .join("000000-00000000/limine.conf")
+        .strip_prefix(boot)
+        .is_ok_and(|p| p.as_os_str().len() < 128);
     if parent != directory || !config_name.eq_ignore_ascii_case("limine.conf") || !path_fits {
         return Err(PublishError::InvalidPath(binary.into()));
     }

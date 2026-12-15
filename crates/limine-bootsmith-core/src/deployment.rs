@@ -6,6 +6,7 @@ pub(crate) use efi::check_efi_replay;
 mod enrollment;
 mod fallback;
 mod install;
+pub mod layout;
 mod publish;
 mod recovery_bundle;
 mod retention;
@@ -40,7 +41,9 @@ pub use publish::{
     inspect_config, preview_edited_publication, preview_publication, preview_publication_status,
     preview_reset_publication, preview_state, require_no_pending_enrollment,
 };
-pub use retention::{PruneReport, RetentionPolicy, preview_prune};
+pub use retention::{
+    PruneReport, RetentionPolicy, StorageFile, StorageReport, preview_prune, storage,
+};
 pub use volume::{EspIdentity, verify_esp_volume};
 
 #[doc(hidden)]

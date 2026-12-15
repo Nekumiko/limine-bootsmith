@@ -14,11 +14,11 @@ use super::{
 };
 use crate::config::semantic::Blake2bDigest;
 
-pub(super) const OWNERSHIP: &str = ".limine-bootsmith.fallback.toml";
-pub(super) const PREVIOUS_CONFIG: &str = ".limine-bootsmith.fallback.rollback.conf";
-pub(super) const REPLACEMENTS: &str = ".limine-bootsmith-replacements";
-const WORK_DIRECTORY: &str = ".limine-bootsmith-switches";
-pub(super) const PREVIOUS_BINARY: &str = ".limine-bootsmith.rollback.efi";
+pub(super) use super::layout::{FALLBACK as OWNERSHIP, REPLACEMENTS};
+pub(super) const PREVIOUS_CONFIG: &str = "fallback-rollback.conf";
+
+const WORK_DIRECTORY: &str = "switches";
+pub(super) const PREVIOUS_BINARY: &str = "rollback.efi";
 const ZERO: Blake2bDigest = Blake2bDigest::from_bytes([0; 64]);
 
 #[derive(Clone, Debug)]
@@ -84,7 +84,7 @@ impl EfiFallback {
         };
         let observed = digest(volume, &path)?;
         let sibling_hash = digest(volume, &sibling)?;
-        let marker = config.with_file_name(OWNERSHIP);
+        let marker = volume.state(config.parent().unwrap()).join(OWNERSHIP);
         if volume.exists(&marker)? {
             let state: Ownership =
                 toml::from_str(&volume.text(&marker)?).map_err(io::Error::other)?;
@@ -394,7 +394,7 @@ impl EfiFallback {
                 loader_hash: hash_bytes(&image),
                 config_hash: hash_bytes(config),
             };
-            let marker = active.with_file_name(OWNERSHIP);
+            let marker = volume.state(active.parent().unwrap()).join(OWNERSHIP);
             let owner = toml::to_string(&owner)
                 .map_err(io::Error::other)?
                 .into_bytes();
@@ -429,7 +429,7 @@ pub(super) fn initial_fallback<'a>(
     if let Destination::Separate(ref paths) = destination
         && !lock.volume.exists(&paths.loader)?
         && !lock.volume.exists(&paths.config)?
-        && !lock.volume.exists(&lock.directory.join(OWNERSHIP))?
+        && !lock.volume.exists(&lock.state_dir().join(OWNERSHIP))?
     {
         return policy.plan_files(
             &lock.volume,
@@ -457,13 +457,13 @@ pub(super) fn publish_initial(
     if record.enrolled {
         plan.files.push((
             Role::Enrolled,
-            lock.directory.join(super::install::ENROLLED),
+            lock.state_dir().join(super::install::ENROLLED),
             record.loader.as_bytes().to_vec(),
         ));
     }
     plan.files.push((
         Role::Installed,
-        lock.directory.join(super::install::INSTALLED),
+        lock.state_dir().join(super::install::INSTALLED),
         toml::to_string(record)
             .map_err(io::Error::other)?
             .into_bytes(),
@@ -616,7 +616,7 @@ impl FallbackPlan<'_> {
             initial,
         } = mode;
         let identity = lock.journal_esp().ok_or(PublishError::RecoveryIdentity)?;
-        let base = lock.directory.join(WORK_DIRECTORY);
+        let base = lock.state_dir().join(WORK_DIRECTORY);
         create_directories(&lock.volume, &base, observer)?;
         let parent = lock.volume.directory(&base)?;
         let directory = tempfile::Builder::new()
@@ -888,7 +888,7 @@ impl SwitchJournal {
 
     fn work_path(&self, lock: &LockedConfig) -> Result<PathBuf, PublishError> {
         let work = lock.boot.join(&self.working);
-        if work.parent() != Some(lock.directory.join(WORK_DIRECTORY).as_path())
+        if work.parent() != Some(lock.state_dir().join(WORK_DIRECTORY).as_path())
             || !work
                 .file_name()
                 .and_then(|name| name.to_str())
@@ -959,15 +959,15 @@ impl SwitchJournal {
                 }
                 Role::FallbackConfig => path == fallback.with_file_name("limine.conf"),
                 Role::FallbackLoader => path == fallback,
-                Role::Ownership => path == lock.directory.join(OWNERSHIP),
+                Role::Ownership => path == lock.state_dir().join(OWNERSHIP),
                 Role::Enrolled => {
                     self.initial
                         && self.enrolled
-                        && path == lock.directory.join(super::install::ENROLLED)
+                        && path == lock.state_dir().join(super::install::ENROLLED)
                         && file.old.is_none_or(|old| old == file.new)
                 }
                 Role::Installed => {
-                    self.initial && path == lock.directory.join(super::install::INSTALLED)
+                    self.initial && path == lock.state_dir().join(super::install::INSTALLED)
                 }
             };
             let active = digest(&lock.volume, &path)?;
@@ -1167,7 +1167,7 @@ impl SwitchJournal {
         }
         if replacing && !restore {
             let backup = lock
-                .directory
+                .state_dir()
                 .join(REPLACEMENTS)
                 .join(work.file_name().unwrap());
             create_directories(&lock.volume, &backup, observer)?;
@@ -1331,7 +1331,7 @@ impl SwitchJournal {
         } else if !self.enrolled && !self.initial && self.repair.is_none() {
             let previous = lock.volume.read(&work.join(old))?;
             report.rollback_config = Some(lock.store_plain_backup(&previous, observer)?);
-            let path = lock.directory.join(PREVIOUS_BINARY);
+            let path = lock.state_dir().join(PREVIOUS_BINARY);
             let previous = lock.volume.read(&work.join(old_binary))?;
             write_atomic(
                 &lock.volume,
@@ -1357,7 +1357,7 @@ impl SwitchJournal {
             let previous = lock.volume.read(&work.join(source))?;
             write_atomic(
                 &lock.volume,
-                &lock.directory.join(PREVIOUS_CONFIG),
+                &lock.state_dir().join(PREVIOUS_CONFIG),
                 &previous,
                 None,
                 rollback_steps(),
@@ -1368,7 +1368,7 @@ impl SwitchJournal {
         lock.volume.unlink(&lock.journal_path(), false)?;
         sync_directory(
             &lock.volume,
-            &lock.directory,
+            &lock.state_dir(),
             PublishStep::JournalCleared,
             observer,
         )?;
@@ -1402,7 +1402,7 @@ fn generated_name(name: &str, prefix: &str) -> bool {
 }
 
 pub(super) fn reclaim_work(lock: &LockedConfig) -> Result<(), PublishError> {
-    let base = lock.directory.join(WORK_DIRECTORY);
+    let base = lock.state_dir().join(WORK_DIRECTORY);
     let handle = match lock.volume.directory(&base) {
         Ok(handle) => handle,
         Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
@@ -1462,7 +1462,7 @@ pub(super) fn reclaim_work(lock: &LockedConfig) -> Result<(), PublishError> {
         if owned {
             lock.verify_volume()?;
             // Make the observed journal state durable before releasing its old staging.
-            lock.volume.directory(&lock.directory)?.sync_all()?;
+            lock.volume.directory(&lock.state_dir())?.sync_all()?;
             cleanup_work(&lock.volume, &path)?;
         }
     }
@@ -1480,7 +1480,7 @@ pub(super) fn owned_paths(
     boot: &Path,
     directory: &Path,
 ) -> Result<OwnedFallback, PublishError> {
-    let path = directory.join(OWNERSHIP);
+    let path = volume.state(directory).join(OWNERSHIP);
     if !volume.exists(&path)? {
         return Ok(OwnedFallback::Absent);
     }
@@ -1695,7 +1695,7 @@ mod tests {
             let (_boot, lock, policy) = fixture();
             fs::remove_file(lock.config_path()).unwrap();
             fs::remove_file(&policy.primary).unwrap();
-            let marker = lock.directory.join(super::super::install::INSTALLED);
+            let marker = lock.state_dir().join(super::super::install::INSTALLED);
             let record = super::super::InstalledLoader {
                 loader: "limine_x64.efi".into(),
                 target: "UEFI/x86-64/x86-64".into(),
@@ -1804,7 +1804,7 @@ mod tests {
                 .unwrap();
             assert_eq!(fs::read(&policy.primary).unwrap(), efi);
             assert_eq!(fs::read(other).unwrap(), b"other loader");
-            let directory = lock.config_path().parent().unwrap();
+            let directory = lock.state_dir();
             assert!(directory.join(super::super::install::INSTALLED).exists());
             assert_eq!(lock.installed_loader().unwrap().unwrap().enrolled, enrolled);
             assert_eq!(
@@ -1901,7 +1901,7 @@ mod tests {
             .unwrap();
         assert_eq!(fs::read(&policy.primary).unwrap(), newer);
         assert_eq!(fs::read(&other).unwrap(), b"other loader");
-        assert!(policy.primary.with_file_name(PREVIOUS_BINARY).is_file());
+        assert!(lock.state_dir().join(PREVIOUS_BINARY).is_file());
 
         fs::remove_file(&policy.primary).unwrap();
         let preview = |install: Installation<'_>| {
@@ -1939,7 +1939,7 @@ mod tests {
 
         // A later enrollment can leave an older ownership record behind.
         fs::remove_file(&policy.primary).unwrap();
-        let directory = lock.config_path().parent().unwrap();
+        let directory = lock.state_dir();
         let marker = directory.join(super::super::install::ENROLLED);
         fs::write(&marker, b"unrelated.efi").unwrap();
         assert!(lock.installed_loader().is_err());
@@ -2138,7 +2138,7 @@ mod tests {
             );
             assert!(!lock.journal_path().exists());
             assert_eq!(
-                fs::read_dir(lock.directory.join(WORK_DIRECTORY))
+                fs::read_dir(lock.state_dir().join(WORK_DIRECTORY))
                     .unwrap()
                     .count(),
                 0
@@ -2177,7 +2177,7 @@ mod tests {
                     )
                 });
             assert!(result.is_err());
-            let base = lock.directory.join(WORK_DIRECTORY);
+            let base = lock.state_dir().join(WORK_DIRECTORY);
             let work = fs::read_dir(&base).unwrap().next().unwrap().unwrap().path();
             let orphan = base.join("switch-ABC123");
             fs::create_dir(&orphan).unwrap();
@@ -2215,7 +2215,7 @@ mod tests {
     }
 
     fn record_owner(lock: &LockedConfig, config: &Path, binary: &Path) {
-        let marker = lock.directory.join(OWNERSHIP);
+        let marker = lock.state_dir().join(OWNERSHIP);
         let owner = Ownership {
             version: 1,
             loader: lock.volume.relative(binary).unwrap().into(),

@@ -18,8 +18,8 @@ use super::{
     validate_enrollment,
 };
 
-pub const INSTALLED: &str = ".limine-bootsmith.installed.toml";
-pub(super) const ENROLLED: &str = ".limine-bootsmith.enrolled";
+pub const INSTALLED: &str = "installation.toml";
+pub(super) const ENROLLED: &str = "enrolled";
 
 pub(super) fn read_loader_source(path: &Path) -> io::Result<Vec<u8>> {
     fs::read(path).map_err(|error| {
@@ -62,7 +62,7 @@ fn read_installed_loader(
     volume: &MountedRoot,
     directory: &Path,
 ) -> Result<Option<InstalledLoader>, PublishError> {
-    let marker = directory.join(INSTALLED);
+    let marker = volume.state(directory).join(INSTALLED);
     let mut installation = match volume.text(&marker) {
         Ok(text) => toml::from_str::<InstalledLoader>(&text).map_err(io::Error::other)?,
         Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
@@ -81,7 +81,7 @@ fn has_enrollment_marker(
     directory: &Path,
     filename: &str,
 ) -> Result<bool, PublishError> {
-    match volume.text(&directory.join(ENROLLED)) {
+    match volume.text(&volume.state(directory).join(ENROLLED)) {
         Ok(name) if name == filename => Ok(true),
         Ok(_) => Err(PublishError::RecoveryIdentity),
         Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(false),
@@ -115,7 +115,7 @@ pub fn pending_installation_kind(
     let (boot, directory, config) = deployment_paths(boot, config)?;
     check_active_path(&boot, &config)?;
     let volume = MountedRoot::open(&boot, Some(identity))?;
-    let journal = match volume.text(&directory.join(".limine-bootsmith.enrollment")) {
+    let journal = match volume.text(&volume.state(&directory).join(super::layout::JOURNAL)) {
         Ok(text) => super::fallback::SwitchJournal::parse(&text),
         Err(error) if error.kind() == io::ErrorKind::NotFound => None,
         Err(error) => return Err(error.into()),
@@ -230,8 +230,12 @@ impl Installation<'_> {
         let owned = installed.is_some() || owned_enrollment;
         if !owned
             && ((self.replacement.is_none() && volume.exists(config)?)
-                || volume.exists(&directory.join(super::enrollment::RollbackRecord::NAME))?
-                || volume.exists(&directory.join(super::fallback::OWNERSHIP))?)
+                || volume.exists(
+                    &volume
+                        .state(directory)
+                        .join(super::enrollment::RollbackRecord::NAME),
+                )?
+                || volume.exists(&volume.state(directory).join(super::fallback::OWNERSHIP))?)
         {
             return Err(PublishError::Configuration(format!(
                 "installation destination {} is already in use; choose an empty destination or restore the existing loader",
@@ -245,9 +249,7 @@ impl Installation<'_> {
                     if self.replacement.is_some() && name == filename {
                         continue;
                     }
-                    if owned && name == super::fallback::PREVIOUS_BINARY {
-                        continue;
-                    }
+
                     if Path::new(&name)
                         .extension()
                         .is_some_and(|ext| ext.eq_ignore_ascii_case("efi"))

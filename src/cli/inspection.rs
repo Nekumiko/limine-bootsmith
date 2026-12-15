@@ -49,11 +49,7 @@ pub(super) fn select<'a>(
 fn managed_id(entry: EntryRef<'_>) -> Option<(MachineId, String)> {
     let owner = EntryMetadata::read(entry.parent()?).ok()?.machine_id?;
     let metadata = EntryMetadata::read(entry).ok()?;
-    let tag = match (metadata.kernel, metadata.kernel_tag) {
-        (Some(key), _) => key.legacy_tag(),
-        (None, Some(tag)) => tag.to_string(),
-        _ => return None,
-    };
+    let tag = metadata.kernel?.menu_id();
     Some((owner, tag))
 }
 

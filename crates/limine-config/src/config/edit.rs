@@ -841,7 +841,15 @@ impl Editor {
             .syntax()
             .children()
             .take_while(|node| node.kind() != SyntaxKind::Entry)
-            .filter(|node| !matches!(node.kind(), SyntaxKind::Blank | SyntaxKind::Comment))
+            .filter(|node| match node.kind() {
+                SyntaxKind::Blank => false,
+                SyntaxKind::Comment => {
+                    matches!(parent, EntryParent::Entry(_))
+                        && Comment::cast(node.clone())
+                            .is_some_and(|comment| comment.is_annotation())
+                }
+                _ => true,
+            })
             .last()
             .map_or_else(
                 || self.body_start(parent),

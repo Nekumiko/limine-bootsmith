@@ -719,6 +719,23 @@ impl<'a> EntryRef<'a> {
         self.view.revision
     }
 
+    /// `#@` annotations in this entry's own body, including their source spans.
+    pub fn annotations(self) -> impl Iterator<Item = Resolved<&'a str>> {
+        let start = self.record().line + 1;
+        let end = self
+            .view
+            .entries
+            .get(self.index + 1)
+            .map_or(self.view.lines.len(), |next| next.line);
+        self.view.lines[start..end].iter().filter_map(move |line| {
+            let value = self.view.slice(line.output).strip_prefix("#@")?;
+            Some(Resolved {
+                value,
+                origin: line.origin(line.output),
+            })
+        })
+    }
+
     pub fn options(self) -> impl Iterator<Item = OptionOccurrence<'a>> + Clone {
         self.view
             .options_in(self.record().options.clone(), Some(self.index))

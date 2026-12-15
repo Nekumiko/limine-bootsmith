@@ -13,7 +13,7 @@ use crate::config::semantic::{
 };
 use crate::config::{Document, EntryTitle, Revision};
 
-const ENCODED_PREFIX: &str = "pkgbase-hex-";
+const MARKER: &str = "bootsmith";
 const FALLBACK_SUFFIX: &str = "-fallback";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -103,7 +103,6 @@ pub struct KernelKey {
     kernel: KernelId,
     variant: BootVariant,
     generator: Option<String>,
-    legacy_id: bool,
 }
 
 impl KernelKey {
@@ -112,7 +111,6 @@ impl KernelKey {
             kernel,
             variant,
             generator: None,
-            legacy_id: false,
         }
     }
     pub fn kernel(&self) -> &KernelId {
@@ -127,10 +125,9 @@ impl KernelKey {
             && self.variant == BootVariant::Normal
             && self.generator.is_none()
     }
-    pub fn with_generator(mut self, generator: &str, legacy_id: bool) -> Result<Self, ValueError> {
+    pub fn with_generator(mut self, generator: &str) -> Result<Self, ValueError> {
         Self::validate_generator(generator)?;
         self.generator = Some(generator.into());
-        self.legacy_id = legacy_id;
         Ok(self)
     }
 
@@ -153,18 +150,6 @@ impl KernelKey {
         self.generator.as_deref()
     }
 
-    pub fn preserves_legacy_id(&self) -> bool {
-        self.legacy_id
-    }
-
-    fn can_migrate(&self, legacy: &Self) -> bool {
-        self.legacy_id
-            && self.generator.is_some()
-            && legacy.generator.is_none()
-            && self.kernel == legacy.kernel
-            && self.variant == legacy.variant
-    }
-
     fn tag_for_kernel(&self, kernel: &str) -> String {
         match self.variant {
             BootVariant::Normal => kernel.to_owned(),
@@ -172,51 +157,23 @@ impl KernelKey {
         }
     }
 
-    pub fn legacy_tag(&self) -> String {
-        if let Some(generator) = &self.generator
-            && !self.legacy_id
-        {
+    pub fn menu_id(&self) -> String {
+        if let Some(generator) = &self.generator {
             return self.tag_for_kernel(&format!("{}.{}", self.kernel, generator));
         }
         self.tag_for_kernel(self.kernel.as_str())
     }
 
-    fn legacy(tag: &KernelId) -> Self {
-        if let Some(base) = tag
-            .as_str()
-            .strip_suffix(FALLBACK_SUFFIX)
-            .filter(|base| !base.is_empty())
-        {
-            Self::new(KernelId(base.into()), BootVariant::Fallback)
-        } else {
-            Self::new(tag.clone(), BootVariant::Normal)
-        }
-    }
-
-    fn needs_discriminator(&self) -> bool {
-        self.generator.is_some()
-            || self.kernel.as_str().starts_with(ENCODED_PREFIX)
-            || (self.variant == BootVariant::Normal
-                && self.kernel.as_str().ends_with(FALLBACK_SUFFIX))
-    }
-
-    fn metadata(&self) -> Result<String, ManagedError> {
-        let tag = self.legacy_tag();
-        let mut text = format!("kernel-id={tag}");
-        if self.needs_discriminator() {
-            text.push_str(&format!(
-                " bootsmith-base={} bootsmith-variant={}",
-                self.kernel, self.variant
-            ));
-        }
+    fn annotation(&self) -> String {
+        let mut text = format!("{MARKER} entry {}", self.kernel);
         if let Some(generator) = &self.generator {
-            text.push_str(&format!(" bootsmith-generator={generator}"));
+            text.push('/');
+            text.push_str(generator);
         }
-        if legacy_value(&text, "kernel-id=", kernel_char) != Some(tag.as_str()) || text.len() > 4095
-        {
-            return Err(ValueError::Invalid("legacy kernel tag cannot be represented").into());
+        if self.variant == BootVariant::Fallback {
+            text.push_str(" fallback");
         }
-        Ok(text)
+        text
     }
 }
 
@@ -260,6 +217,7 @@ pub struct ManagedEntry {
     spec: EntrySpec,
     targets: Option<BTreeSet<BootTarget>>,
     generated_title: bool,
+    description: Option<String>,
 }
 
 impl ManagedEntry {
@@ -270,7 +228,13 @@ impl ManagedEntry {
             spec,
             targets: None,
             generated_title: false,
+            description: None,
         }
+    }
+
+    pub fn with_description(mut self, description: Option<String>) -> Self {
+        self.description = description;
+        self
     }
 
     pub fn with_generated_title(mut self, enabled: bool) -> Self {
@@ -285,7 +249,12 @@ impl ManagedEntry {
 
 #[derive(Debug, Clone)]
 enum Operation {
-    Upsert(EntrySpec, Option<BTreeSet<BootTarget>>, bool),
+    Upsert(
+        EntrySpec,
+        Option<BTreeSet<BootTarget>>,
+        bool,
+        Option<String>,
+    ),
     Patch(EntryPatch),
     Remove,
 }
@@ -317,7 +286,12 @@ impl ManagedChanges {
         self.changes.push(Change {
             group: entry.group,
             key: entry.key,
-            operation: Operation::Upsert(entry.spec, entry.targets, entry.generated_title),
+            operation: Operation::Upsert(
+                entry.spec,
+                entry.targets,
+                entry.generated_title,
+                entry.description,
+            ),
         });
     }
 
@@ -442,7 +416,7 @@ pub enum ManagedError {
     },
     #[error("duplicate requested ID {tag} in group {machine}")]
     Duplicate { machine: MachineId, tag: String },
-    #[error("legacy tag {tag} collides in group {machine} at {origins:?}")]
+    #[error("menu ID {tag} collides in group {machine} at {origins:?}")]
     Collision {
         machine: MachineId,
         tag: String,
@@ -461,135 +435,66 @@ pub enum ManagedError {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct EntryMetadata {
     pub machine_id: Option<MachineId>,
-    pub kernel_tag: Option<KernelId>,
     pub kernel: Option<KernelKey>,
     pub order_priority: u32,
-    discriminator: bool,
 }
-
-type MetadataField = (&'static str, fn(u8) -> bool);
 
 impl EntryMetadata {
     pub fn read(entry: EntryRef<'_>) -> Result<Self, ManagedError> {
-        let mut machine = None;
-        let mut tag: Option<KernelId> = None;
-        let mut base = None;
-        let mut variant = None;
-        let mut generator: Option<String> = None;
-        let mut priority = None;
-        let mut origins = Vec::new();
-        let ambiguous = |origins| ManagedError::Ambiguous {
-            what: "managed metadata",
-            target: entry.target(),
-            origins,
+        let mut metadata = Self {
+            machine_id: None,
+            kernel: None,
+            order_priority: 50,
         };
-
-        for option in entry
-            .options()
-            .filter(|option| option.key().eq_ignore_ascii_case("comment"))
-        {
-            let Ok(value) = option.text() else {
-                if [
-                    "machine-id=",
-                    "kernel-id=",
-                    "order-priority=",
-                    "bootsmith-base=",
-                    "bootsmith-variant=",
-                    "bootsmith-generator=",
-                ]
-                .iter()
-                .any(|key| option.expanded_value().to_ascii_lowercase().contains(key))
-                {
-                    return Err(ambiguous(vec![option.origin()]));
-                }
+        let mut origins = Vec::new();
+        for annotation in entry.annotations() {
+            let mut fields = annotation.value.split_ascii_whitespace();
+            if fields.next() != Some(MARKER) {
                 continue;
-            };
-            let lower = value.to_ascii_lowercase();
-            let fields: [MetadataField; 6] = [
-                ("machine-id=", |byte| byte.is_ascii_hexdigit()),
-                ("kernel-id=", kernel_char),
-                ("bootsmith-base=", kernel_char),
-                ("bootsmith-variant=", kernel_char),
-                ("bootsmith-generator=", kernel_char),
-                ("order-priority=", |byte| byte.is_ascii_digit()),
-            ];
-            let has_metadata = fields.iter().any(|(key, _)| lower.contains(key));
-            if has_metadata {
-                origins.push(option.origin());
             }
-            for (key, valid) in fields {
-                for (offset, _) in lower.match_indices(key) {
-                    let offset = offset + key.len();
-                    let len = value[offset..]
-                        .bytes()
-                        .take_while(|byte| valid(*byte))
-                        .count();
-                    let text = &value[offset..offset + len];
-                    let okay = match key {
-                        "machine-id=" => merge(&mut machine, text.parse()),
-                        "kernel-id=" => merge(&mut tag, text.parse()),
-                        "bootsmith-base=" => merge(&mut base, text.parse()),
-                        "bootsmith-variant=" => merge(&mut variant, text.parse()),
-                        "bootsmith-generator=" => merge(&mut generator, Ok(text.into())),
-                        _ => merge(
-                            &mut priority,
-                            text.parse::<u32>()
-                                .map_err(|_| ValueError::Invalid("order priority")),
-                        ),
-                    };
-                    if !okay {
-                        return Err(ambiguous(origins));
-                    }
-                }
+            let literal =
+                annotation.origin.literal.is_some() && annotation.origin.macros.is_empty();
+            origins.push(annotation.origin);
+            if !literal || origins.len() > 1 || metadata.parse(fields).is_none() {
+                return Err(ManagedError::Ambiguous {
+                    what: "managed metadata",
+                    target: entry.target(),
+                    origins,
+                });
             }
         }
+        Ok(metadata)
+    }
 
-        let discriminator = base.is_some() || variant.is_some() || generator.is_some();
-        let kernel = match (base, variant, &tag) {
-            (Some(base), Some(variant), Some(tag)) => {
-                let mut key = KernelKey::new(base, variant);
-                if let Some(generator) = generator {
-                    let legacy_id = key.legacy_tag() == tag.as_str();
-                    key = key
-                        .with_generator(&generator, legacy_id)
-                        .map_err(|_| ambiguous(origins.clone()))?;
+    fn parse<'a>(&mut self, mut fields: impl Iterator<Item = &'a str>) -> Option<()> {
+        let kind = fields.next()?;
+        let id = fields.next()?;
+        let mut fields = fields.peekable();
+        match kind {
+            "group" => self.machine_id = Some(id.parse().ok()?),
+            "entry" => {
+                let (base, generator) = id
+                    .split_once('/')
+                    .map_or((id, None), |(base, name)| (base, Some(name)));
+                let variant = if fields.next_if_eq(&"fallback").is_some() {
+                    BootVariant::Fallback
+                } else {
+                    BootVariant::Normal
+                };
+                let mut key = KernelKey::new(base.parse().ok()?, variant);
+                if let Some(name) = generator {
+                    key = key.with_generator(name).ok()?;
                 }
-                if key.legacy_tag() != tag.as_str() {
-                    return Err(ambiguous(origins));
-                }
-                Some(key)
+                key.menu_id().parse::<KernelId>().ok()?;
+                self.kernel = Some(key);
             }
-            (None, None, tag) if generator.is_none() => tag.as_ref().map(KernelKey::legacy),
-            _ => return Err(ambiguous(origins)),
-        };
-        Ok(Self {
-            machine_id: machine,
-            kernel_tag: tag,
-            kernel,
-            order_priority: priority.unwrap_or(50),
-            discriminator,
-        })
+            _ => return None,
+        }
+        if let Some(priority) = fields.next() {
+            self.order_priority = priority.strip_prefix("priority=")?.parse().ok()?;
+        }
+        fields.next().is_none().then_some(())
     }
-}
-
-fn merge<T: Eq>(slot: &mut Option<T>, value: Result<T, ValueError>) -> bool {
-    let Ok(value) = value else {
-        return false;
-    };
-    if slot.as_ref().is_some_and(|existing| existing != &value) {
-        return false;
-    }
-    *slot = Some(value);
-    true
-}
-
-fn legacy_value<'a>(input: &'a str, key: &str, allowed: impl Fn(u8) -> bool) -> Option<&'a str> {
-    let offset = input.to_ascii_lowercase().find(key)? + key.len();
-    let len = input[offset..]
-        .bytes()
-        .take_while(|byte| allowed(*byte))
-        .count();
-    (len > 0).then(|| &input[offset..offset + len])
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -702,9 +607,12 @@ pub fn plan_menu_update(
                     ChangeKind::Removed
                 }
                 (Operation::Remove, None) => ChangeKind::AlreadyCurrent,
-                (Operation::Upsert(spec, targets, generated_title), Some(matched)) => {
+                (Operation::Upsert(spec, targets, generated_title, description), Some(matched)) => {
                     if matched.adopt {
-                        transaction.add_comment(matched.id, &change.key.metadata()?)?;
+                        transaction.add_annotation(matched.id, &change.key.annotation())?;
+                    }
+                    if let Some(text) = description {
+                        update_description(&mut transaction, matched.id, text, matched.adopt)?;
                     }
                     transaction.set_spec(matched.id, spec)?;
                     if *generated_title
@@ -721,14 +629,17 @@ pub fn plan_menu_update(
                     }
                     changed(&transaction, &before)
                 }
-                (Operation::Upsert(spec, targets, _), None) => {
+                (Operation::Upsert(spec, targets, _, description), None) => {
                     let group = group_id.expect("upsert group");
                     let id = transaction.insert(
                         EntryPlacement::LastChild(group),
                         spec.title(),
                         false,
                     )?;
-                    transaction.add_comment(id, &change.key.metadata()?)?;
+                    transaction.add_annotation(id, &change.key.annotation())?;
+                    if let Some(text) = description {
+                        transaction.add_comment(id, text)?;
+                    }
                     transaction.set_spec(id, spec)?;
                     if let Some(targets) = targets {
                         transaction.set_applicability(id, targets)?;
@@ -737,7 +648,7 @@ pub fn plan_menu_update(
                 }
                 (Operation::Patch(patch), Some(matched)) => {
                     if matched.adopt {
-                        transaction.add_comment(matched.id, &change.key.metadata()?)?;
+                        transaction.add_annotation(matched.id, &change.key.annotation())?;
                     }
                     transaction.patch(matched.id, patch)?;
                     changed(&transaction, &before)
@@ -745,7 +656,7 @@ pub fn plan_menu_update(
                 (Operation::Patch(_), None) => {
                     return Err(ManagedError::Missing {
                         machine,
-                        tag: change.key.legacy_tag(),
+                        tag: change.key.menu_id(),
                     });
                 }
             };
@@ -875,31 +786,71 @@ fn group_metadata_only(authored: &crate::config::Entry, machine: MachineId) -> b
     if authored.header().to_string().contains("${") {
         return false;
     }
-    let owner = format!("machine-id={machine}");
     let mut owned = false;
     for item in authored.items() {
-        let option = match item {
+        match item {
             Item::Entry(_) | Item::Line(Line::Blank(_) | Line::Header(_)) => continue,
-            Item::Line(Line::Option(option)) if option.has_name("comment") => option,
-            _ => return false,
-        };
-        let value = option.value().text().to_string();
-        for field in value.split_ascii_whitespace() {
-            if field.eq_ignore_ascii_case(&owner) {
+            Item::Line(Line::Comment(comment)) => {
+                let value = comment.text().to_string();
+                let mut fields = value.split_ascii_whitespace();
+                if fields.next() != Some("@bootsmith")
+                    || fields.next() != Some("group")
+                    || fields.next().and_then(|id| id.parse().ok()) != Some(machine)
+                {
+                    return false;
+                }
                 owned = true;
-            } else if field
-                .to_ascii_lowercase()
-                .strip_prefix("order-priority=")
-                .is_none_or(|value| value.parse::<u32>().is_err())
-            {
-                return false;
             }
-        }
-        if value.trim().is_empty() {
-            return false;
+            _ => return false,
         }
     }
     owned
+}
+
+// A generated description immediately follows its annotation. Leave authored
+// comments and target-dependent templates alone, including during adoption.
+fn update_description(
+    transaction: &mut EditBatch<'_>,
+    id: EntryAnchor,
+    text: &str,
+    adopting: bool,
+) -> Result<(), ManagedError> {
+    for view in transaction.views()? {
+        let entry = transaction.effective_entry(&view, id)?;
+        let Some(comment) = entry
+            .options()
+            .find(|option| option.key().eq_ignore_ascii_case("comment"))
+        else {
+            continue;
+        };
+        let origin = comment.origin();
+        if adopting
+            || origin.literal.is_none()
+            || comment.key_origin().literal.is_none()
+            || !is_kernel_description(comment.expanded_value())
+            || !entry.annotations().any(|a| {
+                a.value.starts_with("bootsmith entry ")
+                    && a.origin.line.end() == origin.line.start()
+            })
+        {
+            return Ok(());
+        }
+    }
+    transaction.set_comment(id, text)?;
+    Ok(())
+}
+
+fn is_kernel_description(text: &str) -> bool {
+    let Some(text) = text.strip_prefix("Linux ") else {
+        return false;
+    };
+    let text = text.strip_suffix(" · UKI").unwrap_or(text);
+    let release = match text.split_once(" · ") {
+        Some((release, generator)) if KernelKey::validate_generator(generator).is_ok() => release,
+        Some(_) => return false,
+        None => text,
+    };
+    !release.is_empty() && !release.contains(char::is_whitespace)
 }
 
 fn changed(transaction: &EditBatch<'_>, before: &str) -> ChangeKind {
@@ -918,8 +869,8 @@ fn check_requests(
     let mut groups = BTreeMap::new();
     for change in &updates.changes {
         let machine = change.group.machine;
-        let tag = change.key.legacy_tag();
-        change.key.metadata()?;
+        let tag = change.key.menu_id();
+        tag.parse::<KernelId>()?;
         if !requested.insert((machine, &change.key)) {
             return Err(ManagedError::Duplicate { machine, tag });
         }
@@ -943,7 +894,7 @@ fn check_requests(
                 .map(|change| (change.group.machine, &change.key)),
         )
     {
-        let tag = key.legacy_tag();
+        let tag = key.menu_id();
         if grouped
             .entry(machine)
             .or_default()
@@ -1004,29 +955,25 @@ fn select(
             origins: vec![group_entry.origin()],
         });
     }
-    let mut existing = BTreeMap::<&str, Vec<(EntryRef<'_>, &EntryMetadata)>>::new();
+    let mut existing = BTreeMap::<String, Vec<(EntryRef<'_>, &EntryMetadata)>>::new();
     let children = read_siblings(group_entry.children())?;
     for (entry, meta) in &children {
-        if let Some(tag) = &meta.kernel_tag {
+        if let Some(key) = &meta.kernel {
             existing
-                .entry(tag.as_str())
+                .entry(key.menu_id())
                 .or_default()
                 .push((*entry, meta));
         }
     }
     for (tag, entries) in &existing {
         let collision = entries.len() > 1
-            || expected_tags.get(*tag).is_some_and(|key| {
-                let meta = entries[0].1;
-                !meta.kernel.as_ref().is_some_and(|existing| {
-                    key.can_migrate(existing)
-                        || (existing == key && (!key.needs_discriminator() || meta.discriminator))
-                })
-            });
+            || expected_tags
+                .get(tag)
+                .is_some_and(|key| entries[0].1.kernel.as_ref() != Some(key));
         if collision {
             return Err(ManagedError::Collision {
                 machine,
-                tag: (*tag).into(),
+                tag: tag.clone(),
                 origins: entries.iter().map(|(entry, _)| entry.origin()).collect(),
             });
         }
@@ -1035,7 +982,7 @@ fn select(
     let mut matches = Vec::new();
     let mut claimed = BTreeSet::new();
     for change in changes {
-        let tag = change.key.legacy_tag();
+        let tag = change.key.menu_id();
         let tagged = existing.get(tag.as_str());
         let title = match &change.operation {
             Operation::Upsert(spec, ..) => spec.title().as_str(),
@@ -1065,10 +1012,7 @@ fn select(
             let id = entry_id(transaction, entry)?;
             if entry.is_directory()
                 || meta.machine_id.is_some_and(|id| id != machine)
-                || meta
-                    .kernel
-                    .as_ref()
-                    .is_some_and(|key| *key != change.key && !change.key.can_migrate(key))
+                || meta.kernel.as_ref().is_some_and(|key| *key != change.key)
                 || !claimed.insert(id)
             {
                 return Err(ManagedError::Ambiguous {
@@ -1079,11 +1023,7 @@ fn select(
             }
             hit = Some(Match {
                 id,
-                adopt: tagged.is_none()
-                    || meta
-                        .kernel
-                        .as_ref()
-                        .is_some_and(|key| change.key.can_migrate(key)),
+                adopt: tagged.is_none(),
             });
         }
         matches.push(hit);
@@ -1131,22 +1071,11 @@ fn stamp_group(
     id: EntryAnchor,
     group: &ManagedGroup,
 ) -> Result<(), ManagedError> {
-    let views = transaction.views()?;
-    let mut priority = String::new();
-    if views.iter().all(|view| {
-        transaction.effective_entry(view, id).is_ok_and(|entry| {
-            !entry.options().any(|option| {
-                option.key().eq_ignore_ascii_case("comment")
-                    && option
-                        .expanded_value()
-                        .to_ascii_lowercase()
-                        .contains("order-priority=")
-            })
-        })
-    }) {
-        priority = format!(" order-priority={}", group.priority);
+    let mut marker = format!("{MARKER} group {}", group.machine);
+    if group.priority != 50 {
+        marker.push_str(&format!(" priority={}", group.priority));
     }
-    transaction.add_comment(id, &format!("machine-id={}{priority}", group.machine))?;
+    transaction.add_annotation(id, &marker)?;
     Ok(())
 }
 
@@ -1209,7 +1138,8 @@ fn sort_group(
             {
                 kernels.insert(id);
             }
-            if let (Some(key), Some(tag)) = (meta.kernel, meta.kernel_tag) {
+            if let Some(key) = meta.kernel {
+                let tag = key.menu_id();
                 let rank = match ordering {
                     ManagedOrder::BootOrder(patterns) => patterns
                         .iter()

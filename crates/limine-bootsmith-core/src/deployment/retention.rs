@@ -1,20 +1,25 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::io;
-use std::path::{Component, Path, PathBuf};
+use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
 use super::disk::identity;
 use super::enrollment::{BACKUPS, RollbackRecord};
+use super::layout::{self, AssetRecord};
 use super::publish::{
-    CleanupReport, DurablePublication, LockedConfig, PublishError, PublishObserver, PublishStep,
-    StagedArtifact, deployment_paths, observe, sync_directory, write_atomic,
+    CleanupReport, DurablePublication, LockedConfig, PublishError, PublishObserver, PublishReport,
+    PublishStep, StagedArtifact, deployment_paths, observe, sync_directory, write_atomic,
 };
 use super::volume::{MountedRoot, descriptor_path};
 use super::{DeploymentContext, ReferenceCoverage, RetainedConfig, enrolled_digest};
 use crate::config::semantic::Blake2bDigest;
 use crate::managed::MachineId;
+
+mod producer;
+
+pub(super) const REPAIR_DIGEST: &str = "before-repair.digest";
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
@@ -27,6 +32,8 @@ pub struct RetentionPolicy {
     pub complete_inventory: bool,
     pub pinned_backups: Vec<PathBuf>,
     pub additional_configs: Vec<PathBuf>,
+    #[serde(skip)]
+    full_cleanup: Option<(PathBuf, MachineId)>,
 }
 
 impl Default for RetentionPolicy {
@@ -43,13 +50,24 @@ impl RetentionPolicy {
             complete_inventory: false,
             pinned_backups: Vec::new(),
             additional_configs: Vec::new(),
+            full_cleanup: None,
         }
     }
 
+    pub fn prune_all(&mut self, store: PathBuf, machine: MachineId) {
+        self.keep_previous = 0;
+        self.complete_inventory = true;
+        self.full_cleanup = Some((store, machine));
+    }
+
+    pub fn is_full_cleanup(&self) -> bool {
+        self.full_cleanup.is_some()
+    }
+
     pub fn validate(&self) -> Result<(), PublishError> {
-        if self.minimum_free_bytes == 0 || self.keep_previous == 0 {
+        if self.minimum_free_bytes == 0 {
             return Err(PublishError::Configuration(
-                "retention requires positive free-space and rollback budgets".into(),
+                "retention requires a positive free-space budget".into(),
             ));
         }
         Ok(())
@@ -59,36 +77,87 @@ impl RetentionPolicy {
 #[derive(Default, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(super) struct AssetInventory {
-    assets: BTreeMap<String, String>,
+    installation: String,
+    // Most recent first. Older copies can still be in the active menu after
+    // interrupted publication, or in a retained backup.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub(super) sources: BTreeMap<String, Vec<String>>,
+    pub(super) assets: BTreeMap<String, AssetRecord>,
 }
 
 impl AssetInventory {
     pub(super) fn digest(&self, relative: &str) -> Option<Blake2bDigest> {
-        self.assets.get(relative)?.parse().ok()
+        self.assets.get(relative).map(|record| record.digest)
     }
 
     pub(super) fn read(volume: &MountedRoot, directory: &Path) -> Result<Self, PublishError> {
-        let path = directory.join(".limine-bootsmith.assets.toml");
+        let (state, installation) = volume.installation(directory)?;
+        let path = state.join(layout::INVENTORY);
         match volume.text(&path) {
-            Ok(text) => toml::from_str(&text).map_err(|error| {
-                PublishError::Configuration(format!("invalid managed asset inventory: {error}"))
+            Ok(text) => {
+                let inventory: Self = toml::from_str(&text).map_err(|error| {
+                    PublishError::Configuration(format!("invalid managed asset inventory: {error}"))
+                })?;
+                if inventory.installation != installation {
+                    return Err(PublishError::RecoveryIdentity);
+                }
+                for (path, record) in &inventory.assets {
+                    record.validate(Path::new(path))?;
+                }
+                for (origin, paths) in &inventory.sources {
+                    if origin.parse::<Blake2bDigest>().is_err()
+                        || paths
+                            .iter()
+                            .any(|path| !inventory.assets.contains_key(path))
+                    {
+                        return Err(PublishError::Configuration(
+                            "invalid configured asset association".into(),
+                        ));
+                    }
+                }
+                Ok(inventory)
+            }
+            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(Self {
+                installation,
+                ..Default::default()
             }),
-            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(Self::default()),
             Err(error) => Err(error.into()),
         }
     }
 
-    pub(super) fn track(&mut self, artifacts: &[StagedArtifact]) -> bool {
+    pub(super) fn track(
+        &mut self,
+        volume: &MountedRoot,
+        artifacts: &[StagedArtifact],
+    ) -> Result<bool, PublishError> {
         let mut changed = false;
         for artifact in artifacts {
-            let path = artifact.relative_path().to_string_lossy();
-            let digest = artifact.digest().to_string();
-            if self.assets.get(path.as_ref()) != Some(&digest) {
-                self.assets.insert(path.into_owned(), digest);
+            let path = artifact.relative_path();
+            artifact.record.validate(path)?;
+            let key = path.to_str().unwrap();
+            if let Some(record) = self.assets.get(key) {
+                if !record.compatible(&artifact.record) {
+                    return Err(PublishError::Collision(path.into()));
+                }
+            } else {
+                // Never turn a pre-existing, untracked file into a deletion candidate.
+                let full = volume.path().join(path);
+                if volume.exists(&full)? {
+                    return Err(PublishError::Collision(full));
+                }
+                self.assets.insert(key.into(), artifact.record.clone());
                 changed = true;
             }
+            if let Some(origin) = artifact.origin {
+                let paths = self.sources.entry(origin.to_string()).or_default();
+                if paths.first().map(String::as_str) != Some(key) {
+                    paths.retain(|path| path != key);
+                    paths.insert(0, key.to_owned());
+                    changed = true;
+                }
+            }
         }
-        changed
+        Ok(changed)
     }
 
     pub(super) fn size(&self) -> Result<u64, PublishError> {
@@ -100,7 +169,7 @@ impl AssetInventory {
         lock: &LockedConfig,
         observer: &mut impl PublishObserver,
     ) -> Result<(), PublishError> {
-        let path = lock.directory.join(".limine-bootsmith.assets.toml");
+        let path = lock.state_dir().join(layout::INVENTORY);
         let text = toml::to_string(self).map_err(io::Error::other)?;
         write_atomic(
             &lock.volume,
@@ -117,55 +186,27 @@ impl AssetInventory {
     }
 }
 
-/// A generation is eligible only inside the managed namespace and with its
-/// role, extension, owner, and full digest encoded in the expected shape.
-fn valid_asset(relative: &Path, digest: Blake2bDigest) -> bool {
-    if relative
-        .components()
-        .any(|part| !matches!(part, Component::Normal(_)))
-    {
-        return false;
-    }
-    if let Ok(rest) = relative.strip_prefix("EFI/Bootsmith/Media") {
-        let parts: Vec<_> = rest.iter().filter_map(|part| part.to_str()).collect();
-        return match parts.as_slice() {
-            [file] | [_, file] => {
-                (parts.len() == 1 || parts[0].parse::<Blake2bDigest>().is_ok())
-                    && ["bmp", "png", "jpg", "qoi", "font"]
-                        .iter()
-                        .any(|extension| *file == format!("{digest}.{extension}"))
-            }
-            _ => false,
-        };
-    }
-    if relative.starts_with("EFI/Bootsmith/Files") {
-        return super::ConfiguredAssetRole::matches_path(relative, digest);
-    }
-    let Some(rest) = relative.strip_prefix("EFI/Bootsmith/Assets").ok() else {
-        return false;
-    };
-    let parts: Vec<_> = rest.iter().filter_map(|part| part.to_str()).collect();
-    let [owner, key, file] = parts.as_slice() else {
-        return false;
-    };
-    owner.parse::<MachineId>().is_ok()
-        && key.parse::<Blake2bDigest>().is_ok()
-        && [
-            ("kernel", "bin"),
-            ("initramfs", "img"),
-            ("uki", "efi"),
-            ("early", "img"),
-        ]
-        .into_iter()
-        .any(|(role, extension)| *file == format!("{role}-{digest}.{extension}"))
-}
-
 #[derive(Debug, Default)]
 pub struct PruneReport {
     pub retired_pairs: Vec<PathBuf>,
     pub assets: CleanupReport,
     pub stale_records: Vec<PathBuf>,
     pub blockers: Vec<String>,
+    pub repair_backup: Option<PathBuf>,
+    pub builds: Vec<PathBuf>,
+    pub temporary: Vec<PathBuf>,
+    pub reclaimed_bytes: u64,
+}
+
+impl PruneReport {
+    pub fn changed(&self) -> bool {
+        self.repair_backup.is_some()
+            || !self.builds.is_empty()
+            || !self.temporary.is_empty()
+            || !self.retired_pairs.is_empty()
+            || !self.assets.removed.is_empty()
+            || !self.stale_records.is_empty()
+    }
 }
 
 impl DurablePublication<'_> {
@@ -188,8 +229,38 @@ impl DurablePublication<'_> {
     ) -> Result<(), PublishError> {
         // The retention proof handles backup rotation independently of the
         // inventory requirement for shared assets.
-        self.report.retention = Some(self.lock.prune(context, policy, false, observer)?);
+        let result = self.lock.prune(context, policy, false, observer);
+        if result.is_err() {
+            // An error may have occurred after the rollback directory was retired.
+            for path in [
+                &mut self.report.rollback_config,
+                &mut self.report.rollback_image,
+            ] {
+                if path
+                    .as_ref()
+                    .is_some_and(|file| !self.lock.volume.exists(file).unwrap_or(false))
+                {
+                    *path = None;
+                }
+            }
+        }
+        self.report.record_retention(result?);
         Ok(())
+    }
+}
+
+impl PublishReport {
+    pub fn record_retention(&mut self, report: PruneReport) {
+        for path in [&mut self.rollback_config, &mut self.rollback_image] {
+            if path
+                .as_deref()
+                .and_then(Path::parent)
+                .is_some_and(|parent| report.retired_pairs.iter().any(|pair| pair == parent))
+            {
+                *path = None;
+            }
+        }
+        self.retention = Some(report);
     }
 }
 
@@ -199,7 +270,15 @@ const ORDER: &str = ".order.toml";
 #[derive(Default, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 struct BackupOrder {
-    generations: BTreeMap<String, u64>,
+    generations: BTreeMap<String, Generation>,
+}
+#[derive(Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+struct Generation {
+    rank: u64,
+    #[serde(with = "crate::serde_digest")]
+    digest: Blake2bDigest,
+    plain: bool,
 }
 
 impl BackupOrder {
@@ -209,7 +288,11 @@ impl BackupOrder {
                 let order: Self = toml::from_str(&text).map_err(|error| {
                     PublishError::Configuration(format!("invalid backup order: {error}"))
                 })?;
-                if order.generations.keys().any(|name| !backup_key(name)) {
+                if order
+                    .generations
+                    .iter()
+                    .any(|(name, entry)| !layout::matches(name, entry.digest))
+                {
                     return Err(PublishError::Configuration(
                         "invalid backup name in backup order".into(),
                     ));
@@ -247,7 +330,7 @@ pub(super) fn backup_directories(
     volume: &MountedRoot,
     parent: &Path,
 ) -> Result<Vec<(BackupAge, PathBuf)>, PublishError> {
-    let store = parent.join(BACKUPS);
+    let store = volume.state(parent).join(BACKUPS);
     let handle = match volume.directory(&store) {
         Ok(handle) => handle,
         Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
@@ -263,7 +346,7 @@ pub(super) fn backup_directories(
                 .file_name()
                 .to_str()
                 .and_then(|name| order.generations.get(name))
-                .copied();
+                .map(|entry| entry.rank);
             let time = volume.directory(&path)?.metadata()?.modified()?;
             directories.push(((rank, time), path));
         }
@@ -272,14 +355,61 @@ pub(super) fn backup_directories(
     Ok(directories)
 }
 
-pub(super) fn plain_backup_path(parent: &Path, bytes: &[u8]) -> PathBuf {
-    let digest = super::hash_bytes(bytes).to_string();
-    parent
-        .join(BACKUPS)
-        .join(format!("plain-{}", &digest[..32]))
+pub(super) fn lookup_backup(
+    volume: &MountedRoot,
+    parent: &Path,
+    digest: Blake2bDigest,
+    plain: bool,
+) -> Result<Option<PathBuf>, PublishError> {
+    let store = volume.state(parent).join(BACKUPS);
+    let order = BackupOrder::read(volume, &store)?;
+
+    Ok(order
+        .generations
+        .into_iter()
+        .find(|(_, record)| record.plain == plain && record.digest == digest)
+        .map(|(name, _)| store.join(name)))
 }
 
 impl LockedConfig {
+    pub(super) fn backup_path(
+        &self,
+        digest: Blake2bDigest,
+        plain: bool,
+        allocate: bool,
+    ) -> Result<PathBuf, PublishError> {
+        if let Some(path) = lookup_backup(&self.volume, &self.directory, digest, plain)? {
+            return Ok(path);
+        }
+        if !allocate {
+            return Err(PublishError::InvalidEnrollment);
+        }
+        let store = self.state_dir().join(BACKUPS);
+        super::publish::create_directories(&self.volume, &store, &mut super::NoObserver)?;
+        let order = BackupOrder::read(&self.volume, &store)?;
+        let handle = self.volume.directory(&store)?;
+        let occupied = fs::read_dir(descriptor_path(&handle))?
+            .map(|e| e.map(|e| e.file_name().to_string_lossy().to_ascii_lowercase()))
+            .collect::<io::Result<BTreeSet<_>>>()?;
+        for name in self.day.names(digest) {
+            let path = store.join(&name);
+            if !plain
+                && self
+                    .volume
+                    .relative(&path.join("limine.conf"))?
+                    .as_os_str()
+                    .len()
+                    >= 128
+            {
+                break;
+            }
+            if !occupied.contains(&name) && !order.generations.contains_key(&name) {
+                return Ok(path);
+            }
+        }
+        Err(PublishError::Collision(store))
+    }
+
     pub(super) fn backup_directories(&self) -> Result<Vec<(BackupAge, PathBuf)>, PublishError> {
         backup_directories(&self.volume, &self.directory)
     }
@@ -287,6 +417,8 @@ impl LockedConfig {
     pub(super) fn remember_backup(
         &self,
         directory: &Path,
+        digest: Blake2bDigest,
+        plain: bool,
         observer: &mut impl PublishObserver,
     ) -> Result<(), PublishError> {
         let store = directory.parent().expect("backup store");
@@ -295,14 +427,21 @@ impl LockedConfig {
             .and_then(|name| name.to_str())
             .expect("backup name");
         let mut order = BackupOrder::read(&self.volume, store)?;
-        let newest = order.generations.values().max().copied();
-        if newest.is_some() && order.generations.get(name).copied() == newest {
+        let newest = order.generations.values().map(|g| g.rank).max();
+        if newest.is_some() && order.generations.get(name).map(|g| g.rank) == newest {
             return Ok(());
         }
         let next = newest.unwrap_or(0).checked_add(1).ok_or_else(|| {
             PublishError::Configuration("backup order has reached its limit".into())
         })?;
-        order.generations.insert(name.into(), next);
+        order.generations.insert(
+            name.into(),
+            Generation {
+                rank: next,
+                digest,
+                plain,
+            },
+        );
         order.write(&self.volume, store, observer)
     }
 
@@ -311,7 +450,8 @@ impl LockedConfig {
         bytes: &[u8],
         observer: &mut impl PublishObserver,
     ) -> Result<PathBuf, PublishError> {
-        let directory = plain_backup_path(&self.directory, bytes);
+        let digest = super::hash_bytes(bytes);
+        let directory = self.backup_path(digest, true, true)?;
         let store = directory.parent().expect("backup store");
         let path = directory.join("limine.conf");
         super::publish::create_directories(&self.volume, store, observer)?;
@@ -336,13 +476,14 @@ impl LockedConfig {
                     super::publish::rollback_steps(),
                     observer,
                 )?;
+                self.remember_backup(&directory, digest, true, observer)?;
                 self.volume.rename_noreplace(&staging, &directory)?;
                 let _ = temp.keep();
             }
             Err(error) => return Err(error.into()),
         }
         sync_directory(&self.volume, store, PublishStep::RollbackSynced, observer)?;
-        self.remember_backup(&directory, observer)?;
+        self.remember_backup(&directory, digest, true, observer)?;
         Ok(path)
     }
 
@@ -392,20 +533,16 @@ impl LockedConfig {
             directory: &self.directory,
         };
         let (paths, mut inventory, coverage, report) = scan.plan(context, policy, remove_assets)?;
-        if preview
-            || paths.fallback_gap.is_some()
-            || (report.retired_pairs.is_empty()
-                && report.assets.removed.is_empty()
-                && report.stale_records.is_empty()
-                && paths.tombstones.is_empty())
-        {
+        if preview || paths.retention_gap.is_some() || !report.changed() {
             self.verify_volume()?;
             return Ok(report);
         }
 
         let retiring = !report.retired_pairs.is_empty()
             || !report.assets.removed.is_empty()
-            || !paths.tombstones.is_empty();
+            || !report.temporary.is_empty()
+            || !report.builds.is_empty()
+            || report.repair_backup.is_some();
         if retiring {
             // Standalone cleanup also needs the durability barrier.
             for path in &paths.configs {
@@ -426,6 +563,41 @@ impl LockedConfig {
         self.verify_volume()?;
         if retiring && !coverage.still_current() {
             return Err(PublishError::StaleConfig);
+        }
+        if let Some(path) = &report.repair_backup {
+            let receipt = self.state_dir().join(REPAIR_DIGEST);
+            let digest = self.digest(path)?;
+            if Some(digest) != paths.repair_digest
+                || self.volume.text(&receipt)? != digest.to_string()
+            {
+                return Err(PublishError::Collision(path.clone()));
+            }
+            delete_retired(&self.volume, path, false, observer)?;
+            delete_retired(&self.volume, &receipt, false, observer)?;
+            sync_directory(
+                &self.volume,
+                &self.state_dir(),
+                PublishStep::CleanupSynced,
+                observer,
+            )?;
+        }
+        if paths
+            .predecessor
+            .as_ref()
+            .is_some_and(|pair| report.retired_pairs.contains(pair))
+        {
+            delete_retired(
+                &self.volume,
+                &self.state_dir().join(RollbackRecord::NAME),
+                false,
+                observer,
+            )?;
+            sync_directory(
+                &self.volume,
+                &self.state_dir(),
+                PublishStep::CleanupSynced,
+                observer,
+            )?;
         }
         for pair in &paths.tombstones {
             remove_tombstone(&self.volume, pair, observer)?;
@@ -449,7 +621,7 @@ impl LockedConfig {
             remove_tombstone(&self.volume, &tombstone, observer)?;
         }
         if !report.retired_pairs.is_empty() || !paths.tombstones.is_empty() {
-            let store = self.directory.join(BACKUPS);
+            let store = self.state_dir().join(BACKUPS);
             let mut order = BackupOrder::read(&self.volume, &store)?;
             let previous = order.generations.len();
             for entry in order.generations.keys().cloned().collect::<Vec<_>>() {
@@ -467,8 +639,11 @@ impl LockedConfig {
         }
         for path in &report.assets.removed {
             let relative = self.volume.relative(path)?;
-            let recorded = inventory.assets.get(relative.to_string_lossy().as_ref());
-            let current = self.digest(path)?.to_string();
+            let recorded = inventory
+                .assets
+                .get(relative.to_string_lossy().as_ref())
+                .map(|r| &r.digest);
+            let current = self.digest(path)?;
             if recorded != Some(&current) {
                 return Err(PublishError::Collision(path.clone()));
             }
@@ -491,7 +666,43 @@ impl LockedConfig {
             }
         }
         if !report.assets.removed.is_empty() || !report.stale_records.is_empty() {
+            // Only consider directories identified by this inventory. Leave
+            // the stable category directories and any extra files.
+            let mut parents = BTreeSet::new();
+            for path in report.assets.removed.iter().chain(&report.stale_records) {
+                let relative = self.volume.relative(path)?;
+                for parent in relative
+                    .ancestors()
+                    .skip(1)
+                    .take_while(|dir| dir.components().count() > 3)
+                {
+                    parents.insert(self.boot.join(parent));
+                }
+            }
+            for path in parents.into_iter().rev() {
+                let handle = match self.volume.directory(&path) {
+                    Ok(handle) => handle,
+                    Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
+                    Err(error) => return Err(error.into()),
+                };
+                if fs::read_dir(descriptor_path(&handle))?.next().is_none() {
+                    delete_retired(&self.volume, &path, true, observer)?;
+                    sync_directory(
+                        &self.volume,
+                        path.parent().expect("asset parent"),
+                        PublishStep::CleanupSynced,
+                        observer,
+                    )?;
+                }
+            }
+            inventory.sources.retain(|_, paths| {
+                paths.retain(|path| inventory.assets.contains_key(path));
+                !paths.is_empty()
+            });
             inventory.write(self, observer)?;
+        }
+        if let Some(plan) = paths.producer {
+            plan.apply(observer)?;
         }
         self.verify_volume()?;
         Ok(report)
@@ -523,6 +734,98 @@ pub fn preview_prune(
     Ok(report)
 }
 
+#[derive(Serialize, Debug)]
+pub struct StorageFile {
+    pub path: PathBuf,
+    pub bytes: u64,
+    pub status: &'static str,
+    pub consumers: BTreeSet<(PathBuf, usize)>,
+}
+
+#[derive(Default, Serialize, Debug)]
+pub struct StorageReport {
+    pub active: u64,
+    pub rollback_only: u64,
+    pub reclaimable: u64,
+    pub unverifiable: u64,
+    pub total: u64,
+    pub shared_files: usize,
+    pub files: Vec<StorageFile>,
+    pub blockers: Vec<String>,
+}
+
+/// Inspect the selected installation's managed payloads without opening a writer.
+pub fn storage(
+    boot: &Path,
+    config: &Path,
+    context: DeploymentContext<'_>,
+    policy: &RetentionPolicy,
+) -> Result<StorageReport, PublishError> {
+    let (boot, directory, config) = deployment_paths(boot, config)?;
+    let resolver = context.resolver.in_transaction();
+    let volume = resolver.open_checked_root(&boot, resolver.expected_esp())?;
+    let context = DeploymentContext {
+        scope: context.scope,
+        resolver: &resolver,
+    };
+    let scan = RetentionScan {
+        volume: &volume,
+        boot: &boot,
+        directory: &directory,
+        config: &config,
+    };
+    let (_, inventory, coverage, prune) = scan.plan(context, policy, true)?;
+    let mut report = StorageReport {
+        blockers: prune.blockers,
+        ..Default::default()
+    };
+    let backups = volume.state(&directory).join(BACKUPS);
+    for (relative, record) in inventory.assets {
+        let path = boot.join(&relative);
+        let mut consumers = BTreeSet::new();
+        let mut bytes = 0;
+        let verified = if let Ok(file) = volume.file(&path) {
+            let metadata = file.metadata()?;
+            bytes = metadata.len();
+            if let Ok(id) = identity(&boot, &path, &metadata) {
+                consumers = coverage.consumers(&id);
+            }
+            super::hash_reader(file).is_ok_and(|hash| hash == record.digest)
+        } else {
+            false
+        };
+        let (status, bucket) = if !verified {
+            ("unverifiable", &mut report.unverifiable)
+        } else if consumers
+            .iter()
+            .any(|(menu, _)| !menu.starts_with(&backups))
+        {
+            ("active", &mut report.active)
+        } else if !consumers.is_empty() {
+            ("rollback_only", &mut report.rollback_only)
+        } else if prune.assets.removed.contains(&path) {
+            ("reclaimable", &mut report.reclaimable)
+        } else {
+            ("unverifiable", &mut report.unverifiable)
+        };
+        *bucket += bytes;
+        report.total += bytes;
+        report.shared_files += usize::from(consumers.len() > 1);
+        report.files.push(StorageFile {
+            path: relative.into(),
+            bytes,
+            status,
+            consumers,
+        });
+    }
+    if !coverage.still_current() {
+        return Err(PublishError::StaleConfig);
+    }
+    volume.verify()?;
+    resolver.verify_checked_volumes(&boot)?;
+    Ok(report)
+}
+
 struct RetentionScan<'a> {
     volume: &'a MountedRoot,
     boot: &'a Path,
@@ -548,7 +851,7 @@ impl RetentionScan<'_> {
         policy.validate()?;
         if self
             .volume
-            .exists(&self.config.with_file_name(".limine-bootsmith.enrollment"))?
+            .exists(&self.volume.state(self.directory).join(layout::JOURNAL))?
         {
             return Err(PublishError::PendingEnrollment);
         }
@@ -574,6 +877,16 @@ impl RetentionScan<'_> {
             let coverage = ReferenceCoverage::analyze(&claims);
             if !coverage.gaps().is_empty() {
                 break coverage;
+            }
+            if paths.repair_digest.is_some() {
+                let repair = self.volume.state(self.directory).join(layout::REPAIR);
+                let file = self.volume.file(&repair)?;
+                if identity(self.boot, &repair, &file.metadata()?)
+                    .map_or(true, |id| coverage.references(&id))
+                {
+                    paths.configs.push(repair);
+                    paths.repair_digest = None;
+                }
             }
             let mut candidates = Vec::new();
             for generation in std::mem::take(&mut paths.expired_pairs) {
@@ -607,7 +920,7 @@ impl RetentionScan<'_> {
             }
             paths_promoted = true;
         };
-        if let Some(gap) = &paths.fallback_gap {
+        if let Some(gap) = &paths.retention_gap {
             coverage.add_gap(gap.clone());
         }
         if !coverage.still_current()
@@ -628,13 +941,23 @@ impl RetentionScan<'_> {
         }
         if self
             .volume
-            .directory(&self.directory.join(super::fallback::REPLACEMENTS))
+            .directory(
+                &self
+                    .volume
+                    .state(self.directory)
+                    .join(super::fallback::REPLACEMENTS),
+            )
             .is_ok()
         {
             coverage.add_gap("replacement backups may reference managed assets");
         }
         if coverage.gaps().is_empty() {
             report.retired_pairs.clone_from(&paths.expired_pairs);
+            if paths.repair_digest.is_some() {
+                let path = self.volume.state(self.directory).join(layout::REPAIR);
+                report.reclaimed_bytes += self.volume.file(&path)?.metadata()?.len();
+                report.repair_backup = Some(path);
+            }
         }
         if remove_assets && !policy.complete_inventory && !inventory.assets.is_empty() {
             coverage.add_gap("the retained config and volume inventory is incomplete");
@@ -642,17 +965,12 @@ impl RetentionScan<'_> {
 
         for (relative, value) in &inventory.assets {
             let relative = Path::new(relative);
-            let digest: Blake2bDigest = value
-                .parse()
-                .map_err(|_| PublishError::InvalidAsset(relative.into()))?;
-            if !valid_asset(relative, digest) {
-                return Err(PublishError::InvalidPath(relative.into()));
-            }
+            let digest = value.digest;
             let path = self.boot.join(relative);
             let file = match self.volume.file(&path) {
                 Ok(file) => file,
                 Err(error) if error.kind() == io::ErrorKind::NotFound => {
-                    if paths.fallback_gap.is_none()
+                    if paths.retention_gap.is_none()
                         && context.scope.targets().iter().all(|target| {
                             context
                                 .resolver
@@ -694,12 +1012,73 @@ impl RetentionScan<'_> {
                 .iter()
                 .any(|gap| reason.contains(gap.as_str()))
         });
-        if coverage_blocked_assets
+        if policy.is_full_cleanup()
+            || coverage_blocked_assets
             || (report.retired_pairs.is_empty() && !paths.expired_pairs.is_empty())
         {
             report.blockers.extend(coverage.gaps().iter().cloned());
             report.blockers.sort();
             report.blockers.dedup();
+        }
+        paths.tombstones.retain(|dir| {
+            !coverage
+                .referenced_paths()
+                .any(|path| path.starts_with(dir))
+        });
+        if policy.is_full_cleanup() && !coverage.gaps().is_empty() {
+            paths.tombstones.clear();
+        }
+        if paths.retention_gap.is_none() {
+            report.temporary.clone_from(&paths.tombstones);
+        }
+        for pair in report.retired_pairs.iter().chain(&report.temporary) {
+            let handle = self.volume.directory(pair)?;
+            for child in fs::read_dir(descriptor_path(&handle))? {
+                report.reclaimed_bytes += self
+                    .volume
+                    .file(&pair.join(child?.file_name()))?
+                    .metadata()?
+                    .len();
+            }
+        }
+        for file in &report.assets.removed {
+            report.reclaimed_bytes += self.volume.file(file)?.metadata()?.len();
+        }
+        if remove_assets
+            && coverage.gaps().is_empty()
+            && let Some((store, machine)) = &policy.full_cleanup
+        {
+            let blockers_before = report.blockers.len();
+            let mut live = std::collections::HashSet::new();
+            for path in coverage.referenced_paths().collect::<BTreeSet<_>>() {
+                let Ok(relative) = path.strip_prefix(self.boot) else {
+                    continue;
+                };
+                if !relative
+                    .to_string_lossy()
+                    .to_ascii_lowercase()
+                    .starts_with("efi/bootsmith/")
+                {
+                    continue;
+                }
+                let Some(digest) = relative.to_str().and_then(|key| inventory.digest(key)) else {
+                    report
+                        .blockers
+                        .push(format!("cannot identify build for {}", path.display()));
+                    continue;
+                };
+                if self.volume.file(path).and_then(super::hash_reader).ok() != Some(digest) {
+                    report
+                        .blockers
+                        .push(format!("cannot verify build for {}", path.display()));
+                    continue;
+                }
+                live.insert(digest);
+            }
+            if report.blockers.len() == blockers_before {
+                paths.producer =
+                    producer::Plan::scan(store, self.boot, *machine, &live, &mut report)?;
+            }
         }
         Ok((paths, inventory, coverage, report))
     }
@@ -707,12 +1086,18 @@ impl RetentionScan<'_> {
     fn retention_paths(&self, policy: &RetentionPolicy) -> Result<RetentionPaths, PublishError> {
         let mut paths = RetentionPaths {
             configs: vec![self.config.to_owned()],
-            fallback_gap: None,
+            retention_gap: None,
             expired_pairs: Vec::new(),
             binaries: BTreeMap::new(),
             tombstones: Vec::new(),
+            predecessor: None,
+            repair_digest: None,
+            producer: None,
         };
-        let fallback = self.directory.join(super::fallback::PREVIOUS_CONFIG);
+        let fallback = self
+            .volume
+            .state(self.directory)
+            .join(super::fallback::PREVIOUS_CONFIG);
         if self.volume.exists(&fallback)? {
             paths.configs.push(fallback);
         }
@@ -727,7 +1112,9 @@ impl RetentionScan<'_> {
                     paths.configs.push(config);
                 }
             }
-            super::fallback::OwnedFallback::Mismatch(warning) => paths.fallback_gap = Some(warning),
+            super::fallback::OwnedFallback::Mismatch(warning) => {
+                paths.retention_gap = Some(warning)
+            }
         }
         for path in &policy.additional_configs {
             let path = if path.is_absolute() {
@@ -738,11 +1125,46 @@ impl RetentionScan<'_> {
             paths.configs.push(path.canonicalize()?);
         }
 
+        let pins = policy
+            .pinned_backups
+            .iter()
+            .map(|path| {
+                let path = if path.is_absolute() {
+                    path.clone()
+                } else {
+                    self.boot.join(path)
+                };
+                match path.canonicalize() {
+                    Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(path),
+                    result => result,
+                }
+            })
+            .collect::<io::Result<BTreeSet<_>>>()?;
+        let repair = self.volume.state(self.directory).join(layout::REPAIR);
+        if (policy.is_full_cleanup() || pins.contains(&repair))
+            && self.volume.exists(&repair)?
+            && !paths.configs.contains(&repair)
+        {
+            let digest = super::hash_reader(self.volume.file(&repair)?)?;
+            if !pins.contains(&repair)
+                && self
+                    .volume
+                    .text(&self.volume.state(self.directory).join(REPAIR_DIGEST))
+                    .is_ok_and(|text| text == digest.to_string())
+            {
+                paths.repair_digest = Some(digest);
+            } else {
+                paths.configs.push(repair);
+            }
+        }
         let directories = backup_directories(self.volume, self.directory)?;
         if directories.is_empty() {
             return Ok(paths);
         }
-        let marker = self.directory.join(".limine-bootsmith.enrolled");
+        let marker = self
+            .volume
+            .state(self.directory)
+            .join(super::install::ENROLLED);
         let active_config_hash = super::hash_reader(self.volume.file(self.config)?)?;
         let enrollment = match self.volume.text(&marker) {
             Ok(name) => {
@@ -753,11 +1175,11 @@ impl RetentionScan<'_> {
                 let active_image_hash = super::hash_reader(self.volume.file(&active_image)?)?;
                 let record = self
                     .volume
-                    .text(&self.directory.join(RollbackRecord::NAME))
+                    .text(&self.volume.state(self.directory).join(RollbackRecord::NAME))
                     .ok()
                     .and_then(|text| toml::from_str::<RollbackRecord>(&text).ok());
                 let predecessor = record.and_then(|record| {
-                    record.predecessor(self.directory, &name, active_config_hash, active_image_hash)
+                    record.predecessor(&name, active_config_hash, active_image_hash)
                 });
                 paths
                     .binaries
@@ -767,18 +1189,10 @@ impl RetentionScan<'_> {
             Err(error) if error.kind() == io::ErrorKind::NotFound => None,
             Err(error) => return Err(error.into()),
         };
-        let pins = policy
-            .pinned_backups
-            .iter()
-            .map(|path| {
-                let path = if path.is_absolute() {
-                    path.clone()
-                } else {
-                    self.boot.join(path)
-                };
-                path.canonicalize()
-            })
-            .collect::<io::Result<BTreeSet<_>>>()?;
+        let order = BackupOrder::read(
+            self.volume,
+            &self.volume.state(self.directory).join(BACKUPS),
+        )?;
         let mut old = Vec::new();
         let mut protected = false;
         for (time, directory) in directories {
@@ -786,20 +1200,53 @@ impl RetentionScan<'_> {
                 .file_name()
                 .and_then(|name| name.to_str())
                 .unwrap_or_default();
+            if pins.contains(&directory) && !order.generations.contains_key(name) {
+                paths.retention_gap.get_or_insert_with(|| {
+                    format!(
+                        "pinned backup {} is missing from the backup index",
+                        directory.display()
+                    )
+                });
+                continue;
+            }
             if name.strip_prefix(".retired-").is_some_and(backup_key)
                 || name.strip_prefix(".staging-").is_some_and(|key| {
                     key.len() == 6 && key.bytes().all(|byte| byte.is_ascii_alphanumeric())
                 })
             {
-                paths.tombstones.push(directory);
+                let handle = self.volume.directory(&directory)?;
+                let mut managed = true;
+                for child in fs::read_dir(descriptor_path(&handle))? {
+                    let child = child?;
+                    let file = child.file_name();
+                    let name = file.to_str().unwrap_or_default();
+                    managed &= child.file_type()?.is_file()
+                        && (name == "limine.conf"
+                            || super::enrollment::valid_efi_name(name)
+                            || name.strip_prefix(".tmp").is_some_and(|id| {
+                                id.len() == 6 && id.bytes().all(|b| b.is_ascii_alphanumeric())
+                            }));
+                }
+                if managed
+                    && !pins.contains(&directory)
+                    && !paths
+                        .configs
+                        .iter()
+                        .any(|config| config.starts_with(&directory))
+                {
+                    paths.tombstones.push(directory);
+                }
                 continue;
             }
+            let Some(entry) = order.generations.get(name) else {
+                continue;
+            };
             let config = directory.join("limine.conf");
             let handle = self.volume.directory(&directory)?;
-            let (active, immediate, binary) = if name.starts_with("plain-") {
+            let (active, immediate, binary) = if entry.plain {
                 let bytes = self.volume.read(&config)?;
                 if fs::read_dir(descriptor_path(&handle))?.count() != 1
-                    || plain_backup_path(self.directory, &bytes) != directory
+                    || super::hash_bytes(&bytes) != entry.digest
                 {
                     return Err(PublishError::InvalidEnrollment);
                 }
@@ -816,7 +1263,7 @@ impl RetentionScan<'_> {
                 let image = self.volume.read(&binary)?;
                 let generation = super::enrollment::Pair::new(&bytes, &image);
                 let embedded = enrolled_digest(&image)?;
-                if generation.directory(self.directory) != directory
+                if generation.digest() != entry.digest
                     || (embedded != generation.config
                         && embedded != Blake2bDigest::from_bytes([0; 64]))
                 {
@@ -825,7 +1272,7 @@ impl RetentionScan<'_> {
                 (
                     generation.config == active_config_hash
                         && generation.binary == *active_image_hash,
-                    predecessor.as_ref() == Some(&directory),
+                    *predecessor == Some(generation.digest()),
                     Some(binary),
                 )
             } else {
@@ -833,7 +1280,10 @@ impl RetentionScan<'_> {
             };
             let pinned = pins.contains(&directory) || paths.configs.contains(&config);
             protected |= immediate;
-            if active || pinned || immediate {
+            if immediate {
+                paths.predecessor = Some(directory.clone());
+            }
+            if active || pinned || (immediate && policy.keep_previous > 0) {
                 paths.configs.push(config);
                 if let Some(binary) = binary {
                     paths.binaries.insert(directory, binary);
@@ -849,7 +1299,9 @@ impl RetentionScan<'_> {
             .map(|pair| pair.0);
         for (index, (time, directory, config, binary)) in old.into_iter().enumerate() {
             // FAT modification times can tie. Keep the whole boundary tie.
-            if (enrollment.is_some() && !protected) || index < budget || last_retained == Some(time)
+            if (policy.keep_previous > 0 && enrollment.is_some() && !protected)
+                || index < budget
+                || last_retained == Some(time)
             {
                 paths.configs.push(config);
                 if let Some(binary) = binary {
@@ -866,16 +1318,18 @@ impl RetentionScan<'_> {
 }
 
 fn backup_key(name: &str) -> bool {
-    let key = name.strip_prefix("plain-").unwrap_or(name);
-    key.len() == 32 && key.bytes().all(|byte| byte.is_ascii_hexdigit())
+    layout::prefix(name).is_some()
 }
 
 struct RetentionPaths {
     configs: Vec<PathBuf>,
-    fallback_gap: Option<String>,
+    retention_gap: Option<String>,
     expired_pairs: Vec<PathBuf>,
     binaries: BTreeMap<PathBuf, PathBuf>,
     tombstones: Vec<PathBuf>,
+    predecessor: Option<PathBuf>,
+    repair_digest: Option<Blake2bDigest>,
+    producer: Option<producer::Plan>,
 }
 
 // Only failures removing an already retired or unreferenced file can be

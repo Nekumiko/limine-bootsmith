@@ -56,7 +56,10 @@ test to confirm the kernel starts.
 ### 3. Preview your first update
 
 With Limine and a supported generator (mkinitcpio, Booster or dracut) installed,
-preview the selected kernels and build inputs. This leaves boot files untouched.
+preview the selected kernels and build inputs. Bootsmith builds a separate entry
+for each supported generator on `PATH` by default. To limit the selection, set
+[`hook.generator`](packaging/arch/README.md#kernel-and-menu-settings). The preview
+leaves boot files untouched.
 
 ```sh
 sudo limine-bootsmith update --dry-run
@@ -77,6 +80,9 @@ first time. For automatic updates after kernel upgrades, see
 | Preview changes | `sudo limine-bootsmith update --dry-run` |
 | Rebuild all kernels and update the menu | `sudo limine-bootsmith update` |
 | Rebuild one kernel | `sudo limine-bootsmith rebuild linux-lts` |
+| [Inspect managed files and their sizes](docs/guide.md#boot-storage) | `sudo limine-bootsmith storage --details` |
+| [Preview removal of unpinned history and unused files](docs/guide.md#cleanup) | `sudo limine-bootsmith cleanup --all --dry-run --details` |
+| [Replace the menu and prune history](docs/guide.md#cleanup) | `sudo limine-bootsmith reset --prune` |
 | Refresh checksums and enrollment | `sudo limine-bootsmith refresh` |
 | Inspect an entry by its path from `list` | `sudo limine-bootsmith show 'CachyOS/linux-cachyos'` |
 
@@ -92,7 +98,7 @@ timeout = 10
 
 Run `sudo limine-bootsmith update` to apply the change.
 
-- [Choose a generator and configure kernel builds](packaging/arch/README.md)
+- [Choose generators and configure kernel builds](packaging/arch/README.md#kernel-and-menu-settings)
 - [Customize the menu and add entries](docs/guide.md#configuration)
 - [Manage backups and unused files](docs/guide.md#cleanup)
 - [Recover an interrupted installation](docs/guide.md#recovery)

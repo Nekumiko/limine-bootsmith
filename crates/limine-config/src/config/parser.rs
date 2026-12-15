@@ -135,7 +135,17 @@ pub(super) fn parse(source: &str, mode: Mode) -> Result<Document, InputTooLarge>
             Mode::Expanded => line.text,
         };
         if trim_horizontal(significant).is_empty() || significant.starts_with('#') {
-            trivia_start.get_or_insert(line.offset);
+            // An annotation belongs to the open entry even before its first
+            // child or at EOF. Ordinary boundary comments stay in the container.
+            if open_depth > 0 && significant.starts_with("#@") {
+                parser.flush_trivia(
+                    source,
+                    trivia_start.take().or(Some(line.offset)),
+                    line.offset + line.text.len() + line.ending.len(),
+                );
+            } else {
+                trivia_start.get_or_insert(line.offset);
+            }
             continue;
         }
 

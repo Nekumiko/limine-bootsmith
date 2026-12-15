@@ -1,3 +1,7 @@
+## Compatibility during 0.x.y
+
+The project’s design is still evolving during `0.x.y`. Support only the current design. Do not write migrations for previous schemas or APIs, maintain backward compatibility, or keep legacy code paths.
+
 ## Core UX principles for the CLI and hooks
 
 1. **Work out of the box.** Discover reliable defaults and require configuration only when necessary. Never guess a write target.

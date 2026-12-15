@@ -639,7 +639,7 @@ struct Snapshot {
 /// A conservative reference proof over every retained config and target.
 #[derive(Debug)]
 pub struct ReferenceCoverage {
-    resolved: Vec<ArtifactIdentity>,
+    resolved: Vec<(ArtifactIdentity, PathBuf, usize)>,
     gaps: Vec<String>,
     snapshots: BTreeMap<PathBuf, Snapshot>,
 }
@@ -773,7 +773,11 @@ impl ReferenceCoverage {
                         }
                     });
                 match binding {
-                    Ok(Some(binding)) => self.resolved.push(binding.identity().clone()),
+                    Ok(Some(binding)) => self.resolved.push((
+                        binding.identity().clone(),
+                        path.to_owned(),
+                        usize::from(file.origin().line.start()),
+                    )),
                     Ok(None) => {}
                     Err(error) => self
                         .gaps
@@ -835,10 +839,24 @@ impl ReferenceCoverage {
             })
     }
 
+    pub(super) fn referenced_paths(&self) -> impl Iterator<Item = &Path> {
+        self.resolved.iter().map(|(id, _, _)| id.file())
+    }
+
+    pub(super) fn consumers(
+        &self,
+        file: &ArtifactIdentity,
+    ) -> std::collections::BTreeSet<(PathBuf, usize)> {
+        self.resolved
+            .iter()
+            .filter(|(id, _, _)| id.same_file(file))
+            .map(|(_, config, offset)| (config.clone(), *offset))
+            .collect()
+    }
     pub fn references(&self, file: &ArtifactIdentity) -> bool {
         self.resolved
             .iter()
-            .any(|reference| reference.same_file(file))
+            .any(|(reference, _, _)| reference.same_file(file))
     }
 
     pub fn can_delete(&self, file: &ArtifactIdentity) -> bool {

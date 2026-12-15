@@ -189,6 +189,37 @@ impl<'scope> EditBatch<'scope> {
         self.mutate(|transaction| transaction.patch(line, patch))
     }
 
+    /// Append a `#@` annotation to the entry body. It moves with the entry
+    /// and is independent of Limine's visible `comment:` option.
+    pub fn add_annotation(
+        &mut self,
+        anchor: EntryAnchor,
+        value: &str,
+    ) -> Result<(), SemanticEditError> {
+        let line = self.line(anchor)?;
+        self.mutate(|transaction| {
+            validate_literal(value)?;
+            let entry = transaction.entry(line)?;
+            transaction
+                .editor
+                .insert_comment(LinePosition::LastIn(entry.into()), &format!("@{value}"))?;
+            Ok(())
+        })
+    }
+
+    /// Set the first visible comment without disturbing any additional comments.
+    pub fn set_comment(
+        &mut self,
+        anchor: EntryAnchor,
+        value: &str,
+    ) -> Result<(), SemanticEditError> {
+        let line = self.line(anchor)?;
+        self.mutate(|transaction| {
+            validate_literal(value)?;
+            transaction.set_scalar(Some(line), &["comment"], Some(value), |a, b| a == b)
+        })
+    }
+
     pub fn add_comment(
         &mut self,
         anchor: EntryAnchor,
@@ -1279,8 +1310,22 @@ impl<'a> Transaction<'a> {
             || Ok(EntryParent::Config(self.editor.config().clone())),
             |id| self.entry(id).map(Into::into),
         )?;
+        // Keep a restored description next to its annotation even when the
+        // entry already has protocol and file options.
+        let annotation = if key == "comment"
+            && let EntryParent::Entry(entry) = &parent
+            && entry.options_named("comment").next().is_none()
+        {
+            entry.annotations().last()
+        } else {
+            None
+        };
+        let position = annotation.map_or_else(
+            || LinePosition::LastIn(parent),
+            |line| LinePosition::After(line.into()),
+        );
         self.editor.insert_option(
-            LinePosition::LastIn(parent),
+            position,
             OptionName::new(key).expect("known literal key"),
             value,
         )?;

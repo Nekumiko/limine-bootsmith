@@ -33,7 +33,9 @@ use limine_bootsmith::{
     deployment::*,
     generators::build_variant_suffix,
     managed::{ChangeKind, MenuUpdatePolicy, MenuUpdateSummary},
-    manifest::{ManifestInput, ManifestPublication, plan_manifest_inputs, plan_produced_entries},
+    manifest::{
+        ManifestInput, ManifestPublication, plan_manifest_deployment, plan_produced_entries,
+    },
 };
 use serde_json::json;
 
@@ -126,6 +128,7 @@ pub(super) fn run() -> ExitCode {
                     | Operation::Rebuild { .. }
                     | Operation::Reset { .. }
                     | Operation::Refresh(_)
+                    | Operation::Storage { .. }
                     | Operation::Cleanup { .. }
             ) {
                 Settings::for_bound_command(settings, &args).map(Some)
@@ -199,7 +202,10 @@ fn execute(args: &Cli, settings: Option<Settings>) -> Outcome<ResultOutput> {
     match &args.command {
         Operation::List(inspection) => {
             let (path, target) = Settings::inspection(settings.as_ref(), inspection)?;
-            inspect_list(&inspect_config(&path)?.semantic(target)?)
+            inspect_list(
+                &inspect_config(settings.as_ref().map(|s| s.boot.as_path()), &path)?
+                    .semantic(target)?,
+            )
         }
         Operation::Show {
             inspection,
@@ -220,7 +226,8 @@ fn execute(args: &Cli, settings: Option<Settings>) -> Outcome<ResultOutput> {
                 None
             };
             inspect_entry(
-                &inspect_config(&path)?.semantic(target)?,
+                &inspect_config(settings.as_ref().map(|s| s.boot.as_path()), &path)?
+                    .semantic(target)?,
                 selection,
                 resolver.as_ref(),
             )
@@ -407,18 +414,53 @@ fn publish_request(
         scope: &scope,
         resolver: &resolver,
     };
+    if let Operation::Storage { details } = operation {
+        let report = storage(
+            &settings.boot,
+            &settings.config,
+            context,
+            &settings.retention_for(operation)?,
+        )?;
+        let mut human = heading("Managed boot artifacts");
+        for (label, bytes) in [
+            ("Active", report.active),
+            ("Rollback only", report.rollback_only),
+            ("Reclaimable", report.reclaimable),
+            ("Unverifiable", report.unverifiable),
+            ("Total", report.total),
+        ] {
+            write!(human, "\n  {label:<16} {bytes:>12} bytes")?;
+        }
+        write!(human, "\n  Shared files     {}", report.shared_files)?;
+        if *details {
+            for file in &report.files {
+                write!(
+                    human,
+                    "\n  {}  {} bytes  {}",
+                    file.status,
+                    file.bytes,
+                    file.path.display()
+                )?;
+                for (menu, offset) in &file.consumers {
+                    write!(
+                        human,
+                        "\n    {} at byte {offset}",
+                        terminal(&menu.display().to_string())
+                    )?;
+                }
+            }
+        }
+        let mut data = serde_json::to_value(&report)?;
+        if !*details {
+            data.as_object_mut().unwrap().remove("files");
+        }
+        let mut output = ResultOutput::new(human, data);
+        output.warnings.extend(report.blockers);
+        return Ok(output);
+    }
     if let Operation::Maintenance(Maintenance::Prune { .. }) | Operation::Cleanup { .. } = operation
     {
-        let mut retention = settings.retention.clone().unwrap_or_default();
-        if matches!(
-            operation,
-            Operation::Cleanup {
-                complete_inventory: true,
-                ..
-            }
-        ) {
-            retention.complete_inventory = true;
-        }
+        let retention = settings.retention_for(operation)?;
         let report = if dry_run {
             preview_prune(&settings.boot, &settings.config, context, &retention)?
         } else {
@@ -427,7 +469,7 @@ fn publish_request(
                 .prune(context, &retention, false, &mut NoObserver)?
         };
         let details = !matches!(operation, Operation::Cleanup { details: false, .. });
-        return prune_output(report, dry_run, details);
+        return prune_output(report, dry_run, details, operation.prune_all());
     }
     if let Some(enrollment) = &settings.enrollment {
         if settings.initial_installation || settings.owned_installation {
@@ -476,7 +518,7 @@ fn publish_request(
                 .as_mut()
                 .map(|runner| runner as &mut dyn EnrollmentRunner),
         );
-        return preview_update(
+        let mut preview = preview_update(
             settings,
             register,
             default,
@@ -487,7 +529,12 @@ fn publish_request(
                 mode,
                 minimum_free_bytes: settings.minimum_free()?,
             },
-        );
+        )?;
+        if operation.prune_all() {
+            preview.human.push_str("\n  After publication, remove the repair copy, unpinned history and unused managed files and builds. Exact candidates depend on the new menu.");
+            preview.data["prune_after_publication"] = json!(true);
+        }
+        return Ok(preview);
     }
     if let Operation::Deploy { manifests, .. } = operation
         && manifests.iter().any(|path| path == Path::new("-"))
@@ -546,7 +593,10 @@ fn publish_request(
             (lock.read()?, recovery)
         }
         Some(lock) => lock.begin(&mode, &mut NoObserver)?,
-        None => (inspect_config(&settings.config)?, None),
+        None => (
+            inspect_config(Some(&settings.boot), &settings.config)?,
+            None,
+        ),
     };
     if let Operation::Deploy { manifests, options } = operation {
         let policy = MenuUpdatePolicy {
@@ -566,7 +616,13 @@ fn publish_request(
                 }
             })
             .collect::<Vec<_>>();
-        let plan = plan_manifest_inputs(&document, &scope, &inputs, &policy)?;
+        let plan = plan_manifest_deployment(
+            &document,
+            &scope,
+            &inputs,
+            &policy,
+            Some((&settings.boot, &settings.config, lock.as_ref())),
+        )?;
         let mut result = match &lock {
             Some(lock) => {
                 let mut durable = plan.apply(
@@ -680,7 +736,7 @@ fn record_backup_rotation(
     let defaults = RetentionPolicy::default();
     let retention = settings.retention.as_ref().unwrap_or(&defaults);
     match lock.rotate_backups(context, retention, &mut NoObserver) {
-        Ok(backups) => report.retention = Some(backups),
+        Ok(backups) => report.record_retention(backups),
         Err(error) => report.warnings.push(error.to_string()),
     }
 }
@@ -791,7 +847,7 @@ fn include_menu_changes(output: &mut ResultOutput, summary: &MenuUpdateSummary) 
             .entries
             .iter()
             .map(|change| json!({
-                "id": format!("{}/{}", change.machine, change.key.legacy_tag()),
+                "id": format!("{}/{}", change.machine, change.key.menu_id()),
                 "change": match change.kind {
                  ChangeKind::Inserted => "inserted",
                  ChangeKind::Updated => "updated",
@@ -808,27 +864,67 @@ const INCOMPLETE_INVENTORY: &str = "the retained config and volume inventory is 
 const REFERENCED_ASSET: &str = "a retained config references this artifact";
 const REFERENCED_BACKUP: &str = "a retained config references an older backup";
 
-fn prune_output(report: PruneReport, preview: bool, details: bool) -> Outcome<ResultOutput> {
+fn cleanup_summary(report: &PruneReport, preview: bool) -> String {
+    let verb = if preview { "Would remove" } else { "Removed" };
+    let counts = [
+        (
+            report.assets.removed.len(),
+            "managed artifact",
+            "managed artifacts",
+        ),
+        (
+            report.retired_pairs.len() + usize::from(report.repair_backup.is_some()),
+            "backup",
+            "backups",
+        ),
+        (report.builds.len(), "build generation", "build generations"),
+        (
+            report.temporary.len(),
+            "temporary directory",
+            "temporary directories",
+        ),
+        (
+            report.stale_records.len(),
+            "stale inventory record",
+            "stale inventory records",
+        ),
+    ];
+    let items = counts
+        .into_iter()
+        .filter(|(count, _, _)| *count > 0)
+        .map(|(count, singular, plural)| {
+            format!("{count} {}", if count == 1 { singular } else { plural })
+        })
+        .collect::<Vec<_>>();
+    if items.is_empty() {
+        return "No files eligible for cleanup".into();
+    }
+    format!(
+        "{verb} {} ({} bytes)",
+        items.join(", "),
+        report.reclaimed_bytes
+    )
+}
+
+fn prune_output(
+    report: PruneReport,
+    preview: bool,
+    details: bool,
+    all: bool,
+) -> Outcome<ResultOutput> {
     let mut human = heading(if preview {
         "Cleanup preview"
     } else {
         "Cleanup"
     });
-    let assets = report.assets.removed.len();
-    let backups = report.retired_pairs.len();
-    let records = report.stale_records.len();
-    if assets + backups + records == 0 {
+    if report.changed() {
+        write!(human, "\n  {}", cleanup_summary(&report, preview))?;
+    } else {
         human.push_str(if preview {
             "\n  No files eligible for cleanup"
         } else {
             "\n  No files removed"
         });
-    } else {
-        let verb = if preview { "Would remove" } else { "Removed" };
-        write!(
-            human,
-            "\n  {verb} {assets} managed artifacts, {backups} backups and {records} stale inventory records"
-        )?;
     }
     let referenced = report
         .assets
@@ -872,6 +968,9 @@ fn prune_output(report: PruneReport, preview: bool, details: bool) -> Outcome<Re
         for (label, paths) in [
             ("Managed artifacts", report.assets.removed.as_slice()),
             ("Backups", report.retired_pairs.as_slice()),
+            ("Repair backup", report.repair_backup.as_slice()),
+            ("Build generations", report.builds.as_slice()),
+            ("Temporary directories", report.temporary.as_slice()),
         ] {
             if !paths.is_empty() {
                 write!(
@@ -899,13 +998,6 @@ fn prune_output(report: PruneReport, preview: bool, details: bool) -> Outcome<Re
                 }
             }
         }
-        for reason in report
-            .blockers
-            .iter()
-            .filter(|reason| !matches!(reason.as_str(), INCOMPLETE_INVENTORY | REFERENCED_BACKUP))
-        {
-            write!(human, "\n  {}", terminal(reason))?;
-        }
         for (path, reason) in &report.assets.retained {
             if !matches!(reason.as_str(), REFERENCED_ASSET | INCOMPLETE_INVENTORY)
                 && !report
@@ -918,43 +1010,20 @@ fn prune_output(report: PruneReport, preview: bool, details: bool) -> Outcome<Re
         }
     }
     let mut data = json!({});
-    data[if preview { "would_change" } else { "changed" }] = json!(assets + backups + records > 0);
+    data[if preview { "would_change" } else { "changed" }] = json!(report.changed());
     let mut output = ResultOutput::new(human, data);
     output.warnings.extend(retention_warnings(&report));
+    output.partial = all && !preview && !output.warnings.is_empty();
     output.json_details = Some(JsonDetails::Prune(Box::new(report)));
     Ok(output)
 }
 
 fn cleanup_path(path: &Path) -> String {
-    let name = path
-        .file_name()
-        .unwrap_or(path.as_os_str())
-        .to_string_lossy();
-    if let Some((stem, extension)) = name.rsplit_once('.') {
-        let (prefix, digest) = stem
-            .split_once('-')
-            .map_or(("", stem), |(role, digest)| (role, digest));
-        if digest.len() == 128 && digest.bytes().all(|byte| byte.is_ascii_hexdigit()) {
-            let short = if prefix.is_empty() {
-                format!("{}….{extension}", &digest[..12])
-            } else {
-                format!("{prefix}-{}….{extension}", &digest[..12])
-            };
-            let parent = path
-                .parent()
-                .and_then(Path::file_name)
-                .and_then(|name| name.to_str());
-            return match parent {
-                Some(key)
-                    if key.len() == 128 && key.bytes().all(|byte| byte.is_ascii_hexdigit()) =>
-                {
-                    format!("{short}  (generation {})", &key[..8])
-                }
-                _ => short,
-            };
-        }
-    }
-    terminal(&name)
+    let relative = path
+        .ancestors()
+        .find(|p| p.ends_with(layout::ROOT))
+        .and_then(|root| path.strip_prefix(root).ok());
+    terminal(&relative.unwrap_or(path).display().to_string())
 }
 
 fn discover_hook_entries(
@@ -1046,7 +1115,7 @@ fn preview_discovered_entries(
         .entries
         .iter()
         .filter(|change| change.kind == ChangeKind::Removed)
-        .map(|change| change.key.legacy_tag())
+        .map(|change| change.key.menu_id())
         .collect();
 
     Ok((candidate, removed_entries))
@@ -1066,18 +1135,25 @@ fn preview_update(
         return Err(io::Error::other("installation requires an installed Linux kernel").into());
     }
     let request = update_build_request(&inventory, package);
-    let will_build = inventory.kernels().any(|kernel| request.selects(kernel));
-    let mut options = settings.hook_options(hook.machine()?, None, will_build)?;
-    settings.select_generator(&mut options, will_build)?;
+    let selected: Vec<_> = inventory
+        .kernels()
+        .filter(|kernel| request.selects(kernel))
+        .collect();
+    let will_build = !selected.is_empty();
+    let mut options = settings.hook_options(
+        hook.machine()?,
+        None,
+        selected.iter().map(|kernel| kernel.pkgbase()),
+    )?;
     if will_build {
         options.validate_build_scope(deployment.context.scope)?;
     }
     check_package(&inventory, package)?;
     let before = if source == MenuSource::Reset {
-        require_no_pending_enrollment(&settings.config)?;
-        inspect_config(&settings.config).ok()
+        require_no_pending_enrollment(Some(&settings.boot), &settings.config)?;
+        inspect_config(Some(&settings.boot), &settings.config).ok()
     } else {
-        match inspect_config(&settings.config) {
+        match inspect_config(Some(&settings.boot), &settings.config) {
             Ok(document) => Some(document),
             Err(PublishError::Io(error))
                 if source == MenuSource::CreateIfMissing
@@ -1123,8 +1199,12 @@ fn preview_update(
     )?;
 
     let mut builds = Vec::new();
-    for kernel in inventory.kernels().filter(|kernel| request.selects(kernel)) {
+    let mut generators = Vec::new();
+    for kernel in selected {
         for generator in options.generator_order(kernel.pkgbase()) {
+            if !generators.contains(generator) {
+                generators.push(generator.clone());
+            }
             for variant in options.variants(kernel.pkgbase()) {
                 let (command_line, early_initrds) =
                     options.build_inputs(&settings.boot, kernel.pkgbase(), generator, variant)?;
@@ -1186,13 +1266,18 @@ fn preview_update(
         if settings.replacement.is_some() {
             write!(
                 human,
-                "\n  Replace {} loader and sibling menu. All previous menu entries will be absent.\n  Backup  {}/.limine-bootsmith-replacements/\n  Signing  {}\n  Create fallback only in an empty location. Builds are planned only",
+                "\n  Replace {} loader and sibling menu. All previous menu entries will be absent.\n  Backup  {}/\n  Signing  {}\n  Create fallback only in an empty location. Builds are planned only",
                 if settings.owned_installation {
                     "owned"
                 } else {
                     "unowned"
                 },
-                terminal(&loader.parent().unwrap().display().to_string()),
+                terminal(
+                    &layout::state(&settings.boot, loader.parent().unwrap())
+                        .join(layout::REPLACEMENTS)
+                        .display()
+                        .to_string()
+                ),
                 if settings.enrollment.is_some() {
                     "enroll and sign"
                 } else {
@@ -1227,22 +1312,7 @@ fn preview_update(
             config: settings.config.clone(),
             loader: settings.loader_path().map(Path::to_owned),
             targets: settings.targets.clone(),
-            generator: hook.generator.clone().or_else(|| {
-                (options.menu_update.generator_order.len() == 1)
-                    .then(|| options.menu_update.generator_order[0].clone())
-            }),
-            generators: {
-                let mut seen = BTreeSet::new();
-                options
-                    .menu_update
-                    .generator_order
-                    .iter()
-                    .map(String::as_str)
-                    .chain(hook.all_generator_names())
-                    .filter(|&name| seen.insert(name))
-                    .map(str::to_owned)
-                    .collect()
-            },
+            generators,
             producer_store: hook.producer_store.clone(),
             command_line: options.command_line.as_ref().map(ToString::to_string),
             builds,
@@ -1261,7 +1331,7 @@ fn preview_update(
             "replacement": settings.replacement.is_some(),
             "owned": settings.owned_installation,
             "enroll_and_sign": settings.enrollment.is_some(),
-            "backup_directory": settings.replacement.map(|_| settings.config.with_file_name(".limine-bootsmith-replacements")),
+            "backup_directory": settings.replacement.map(|_| layout::state(&settings.boot,settings.config.parent().unwrap()).join(layout::REPLACEMENTS)),
             "fallback_if_free": settings.maintains_fallback(),
             "builds_verified": false,
         });
@@ -1440,16 +1510,12 @@ fn finish_menu(
 }
 
 fn retention_warnings(report: &PruneReport) -> impl Iterator<Item = String> {
-    let mut reasons = BTreeSet::new();
-    if report
+    let mut reasons = report
         .blockers
         .iter()
-        .any(|reason| !matches!(reason.as_str(), INCOMPLETE_INVENTORY | REFERENCED_BACKUP))
-    {
-        reasons.insert(
-            "cleanup kept files because some retained configs or boot files could not be verified",
-        );
-    }
+        .map(String::as_str)
+        .filter(|reason| !matches!(*reason, INCOMPLETE_INVENTORY | REFERENCED_BACKUP))
+        .collect::<BTreeSet<_>>();
     for (_, reason) in &report.assets.retained {
         if reason != REFERENCED_ASSET
             && !report
@@ -1654,9 +1720,7 @@ fn execute_hook(
         .hook
         .as_ref()
         .ok_or_else(|| io::Error::other("the packaged hook requires a [hook] settings table"))?;
-    let retention = settings.retention.as_ref().ok_or_else(|| {
-        io::Error::other("automatic deployment requires a [retention] settings table")
-    })?;
+    let retention = settings.retention_for(&args.command)?;
     let inventory = KernelInventory::pacman(&hook.modules)?;
     if installation && inventory.kernels().next().is_none() {
         return Err(io::Error::other("installation requires an installed Linux kernel").into());
@@ -1714,11 +1778,11 @@ fn execute_hook(
     };
     let current =
         entries::replace_with_default(current, &body, deployment.context.scope, &default, false)?;
-    let will_build = inventory
+    let selected = inventory
         .kernels()
-        .any(|kernel| targets.request.selects(kernel));
-    let mut options = settings.hook_options(machine, Some(lock), will_build)?;
-    settings.select_generator(&mut options, will_build)?;
+        .filter(|kernel| targets.request.selects(kernel));
+    let mut options =
+        settings.hook_options(machine, Some(lock), selected.map(|kernel| kernel.pkgbase()))?;
     options.menu_update.default_entry = default;
     let warnings = discover_hook_entries(
         settings,
@@ -1740,12 +1804,13 @@ fn execute_hook(
             targets,
             options: &options,
             deployment,
-            retention,
+            retention: &retention,
             producer_directory: &hook.producer_store,
         },
         &mut runners,
         &mut NoObserver,
         PreparedHook {
+            reserved: &configured.artifacts,
             menu: &current,
             baseline: ObservedConfig {
                 bytes: bytes.as_deref(),
@@ -1770,7 +1835,7 @@ fn execute_hook(
         }
     })?;
     let mut result = result;
-    if will_build
+    if result.built > 0
         && result.failures.is_empty()
         && !settings.local_output
         && !settings.is_recovery()
@@ -1809,7 +1874,20 @@ fn finish_hook(
         .iter()
         .flat_map(retention_warnings)
         .collect::<Vec<_>>();
+    let cleanup = result
+        .publication
+        .retention
+        .as_ref()
+        .filter(|_| args.command.prune_all())
+        .map(|report| (report.changed(), cleanup_summary(report, false)));
     let mut output = publication_output(Some(result.publication), None, result.recovery)?;
+    if let Some((changed, summary)) = cleanup {
+        if changed {
+            output.data["changed"] = json!(true);
+        }
+        write!(output.human, "\n{summary}")?;
+    }
+    let result_was_blocked = !retention_warnings.is_empty();
     output.warnings.extend(retention_warnings);
     output.warnings.extend(result.warnings);
     output.data["built"] = json!(result.built);
@@ -1826,12 +1904,12 @@ fn finish_hook(
             "No previous managed entry confirmed."
         };
         output.warnings.push(format!(
-            "{} ({}): {}. {retained} Retry with {retry}",
-            failure.pkgbase, failure.version, failure.error
+            "{} ({}, {}): {}. {retained} Retry with {retry}",
+            failure.pkgbase, failure.version, failure.generator, failure.error
         ));
         failures.push(json!({
             "pkgbase": failure.pkgbase.to_string(), "version": failure.version, "message": failure.error.to_string(),
-            "retained_entry": failure.retained_entry, "retry":retry,
+            "generator": failure.generator, "retained_entry": failure.retained_entry, "retry":retry,
         }));
     }
     output.data["failures"] = serde_json::Value::Array(failures);
@@ -1845,7 +1923,10 @@ fn finish_hook(
             }))
             .collect::<Vec<_>>()
     );
-    output.partial = !complete;
+    output.partial = !complete || (args.command.prune_all() && result_was_blocked);
+    if args.command.prune_all() && output.partial {
+        output.warnings.push("The fresh menu was published. Resolve the cleanup issue and retry cleanup --all with the same settings.".into());
+    }
     output
         .warnings
         .extend(result.cleanup_failures.iter().map(ToString::to_string));
@@ -2112,6 +2193,7 @@ mod tests {
             .push(limine_bootsmith::arch::KernelFailure {
                 pkgbase: "linux".parse().unwrap(),
                 version: "6.2".into(),
+                generator: "booster",
                 retained_entry: true,
                 error: HookError::DuplicatePkgbase,
             });

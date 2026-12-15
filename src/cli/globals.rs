@@ -244,7 +244,9 @@ impl LimineSettings {
                     .host_file(origin, role)
                     .and_then(|file| match file {
                         HostFile::Source(path) => format(&path)
-                            .and_then(|extension| location.stage(&path, origin, role, extension))
+                            .and_then(|extension| {
+                                location.stage(&path, origin, role, extension, &result.artifacts)
+                            })
                             .map(|artifact| {
                                 let uri = artifact.uri();
                                 result.artifacts.push(artifact);
@@ -521,6 +523,7 @@ mod tests {
         lock: Option<&'a LockedConfig>,
     ) -> AssetLocation<'a> {
         AssetLocation {
+            day: limine_bootsmith::deployment::layout::Day::now(),
             boot,
             config,
             scope,
@@ -704,7 +707,7 @@ mod tests {
         let target = boot.join(applied.artifacts[0].relative_path());
         let menu = applied.document.to_string();
         assert!(
-            menu.find("boot():/existing.qoi").unwrap() < menu.find("Files/wallpaper-").unwrap()
+            menu.find("boot():/existing.qoi").unwrap() < menu.find("media/wallpaper/").unwrap()
         );
         lock.publish(
             &original,
@@ -797,7 +800,7 @@ mod tests {
             .unwrap();
         let menu = missing.document.to_string();
         assert!(menu.contains("wallpaper: boot():/existing.qoi"));
-        assert!(!menu.contains("Files/wallpaper-"));
+        assert!(!menu.contains("media/wallpaper/"));
         assert!(missing.warnings[0].contains("Limine's default"));
     }
 

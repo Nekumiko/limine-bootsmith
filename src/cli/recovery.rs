@@ -78,9 +78,11 @@ pub(super) fn run(settings: Settings, args: &Cli, phase: RecoveryPhase) -> Outco
         enrollment.check_inferred_signer()?;
     }
     let lock = lock.with_recovery_context(context);
-    let will_build = inventory.kernels().next().is_some();
-    let mut options = settings.hook_options(hook.machine()?, None, will_build)?;
-    settings.select_generator(&mut options, will_build)?;
+    let options = settings.hook_options(
+        hook.machine()?,
+        None,
+        inventory.kernels().map(|kernel| kernel.pkgbase()),
+    )?;
     let mut signer = settings.enrollment.as_ref().map(EnrollmentSettings::runner);
     let mut mode = EnrollmentSettings::mode(
         settings.enrollment.as_ref(),
@@ -196,6 +198,7 @@ pub(super) fn run(settings: Settings, args: &Cli, phase: RecoveryPhase) -> Outco
             &mut runners,
             &mut NoObserver,
             PreparedHook {
+                reserved: &configured.artifacts,
                 menu: &menu,
                 baseline,
                 fresh,
@@ -294,7 +297,7 @@ mod tests {
             "default_entry: 1\n",
             "# Begin Bootsmith settings entries\n",
             "/Declared\nprotocol: linux\npath: boot():/configured\n",
-            "comment: bootsmith-declaration: declared\n",
+            "#@bootsmith-settings declared\n",
             "# End Bootsmith settings entries\n",
             "/Manual\nprotocol: linux\npath: boot():/manual\n",
         ))

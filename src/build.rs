@@ -444,9 +444,38 @@ fn cgroup_headroom() -> io::Result<Option<u64>> {
     Ok(limit)
 }
 
+/// Ordered selection shared by global and per-kernel build settings.
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(try_from = "GeneratorInput")]
+pub struct GeneratorSelection(pub Vec<String>);
+
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum GeneratorInput {
+    One(String),
+    Many(Vec<String>),
+}
+
+impl TryFrom<GeneratorInput> for GeneratorSelection {
+    type Error = &'static str;
+
+    fn try_from(input: GeneratorInput) -> Result<Self, Self::Error> {
+        let names = match input {
+            GeneratorInput::One(name) => vec![name],
+            GeneratorInput::Many(names) => names,
+        };
+        if names.is_empty() || names.iter().collect::<BTreeSet<_>>().len() != names.len() {
+            return Err("generator requires a nonempty selection of distinct names");
+        }
+        Ok(Self(names))
+    }
+}
+
 #[derive(Clone, Debug, Default, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct KernelRules {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub generator: Option<GeneratorSelection>,
     #[serde(flatten)]
     common: LineRule,
     #[serde(default)]
@@ -468,19 +497,6 @@ struct GeneratorRule {
 #[serde(deny_unknown_fields)]
 struct LineRule {
     cmdline: Option<CommandLineRule>,
-    #[serde(
-        rename = "cmdline_append",
-        default,
-        deserialize_with = "retired_append",
-        skip_serializing
-    )]
-    _retired_append: (),
-}
-
-fn retired_append<'de, D: serde::Deserializer<'de>>(_: D) -> Result<(), D::Error> {
-    Err(serde::de::Error::custom(
-        "use cmdline.append instead of cmdline_append",
-    ))
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
@@ -497,9 +513,13 @@ struct AppendCommandLine {
 }
 
 impl KernelRules {
-    /// Generator names referenced by command-line overrides.
+    /// Generator names referenced by this selection or its command-line overrides.
     pub fn generator_names(&self) -> impl Iterator<Item = &str> {
-        self.generators.keys().map(String::as_str)
+        self.generator
+            .iter()
+            .flat_map(|selection| &selection.0)
+            .chain(self.generators.keys())
+            .map(String::as_str)
     }
 
     pub fn validate(&self) -> io::Result<()> {

@@ -148,3 +148,36 @@ fn bulk_selectors_count_visible_duplicates_in_large_menus() {
         view.entries().last().unwrap().origin()
     );
 }
+
+#[test]
+fn annotations_move_with_entries_and_do_not_consume_boundary_notes() {
+    use limine_config::semantic::EditBatch;
+    let target: BootTarget = "UEFI/x86-64/x86-64".parse().unwrap();
+    let scope = ValidationScope::Single(target);
+    let document = Document::parse("/Group\r\n    #@owner group\r\n//First\r\n    #@owner first\r\n# Keep here\r\n//Second\r\n    #@owner second").unwrap();
+    let mut batch = EditBatch::new(&document, &scope).unwrap();
+    let view = document.semantic(target).unwrap();
+    let mut entries = view.entries();
+    let group = entries.next().unwrap();
+    let first = entries.next().unwrap();
+    let second = entries.next().unwrap();
+    assert_eq!(group.annotations().next().unwrap().value, "owner group");
+    let first = batch.anchor(first).unwrap();
+    let second = batch.anchor(second).unwrap();
+    batch.move_to(first, EntryPlacement::After(second)).unwrap();
+    let moved = batch.finish(&DefaultPolicy::Preserve).unwrap().document;
+    let source = moved.to_string();
+    assert!(
+        source.contains(
+            "# Keep here\r\n//Second\r\n    #@owner second\r\n//First\r\n    #@owner first"
+        ),
+        "{source:?}"
+    );
+    let view = moved.semantic(target).unwrap();
+    let mut batch = EditBatch::new(&moved, &scope).unwrap();
+    let first = batch.anchor(view.entries().last().unwrap()).unwrap();
+    batch.remove(first).unwrap();
+    let result = batch.finish(&DefaultPolicy::Preserve).unwrap().document;
+    assert!(!result.to_string().contains("owner first"));
+    assert!(result.to_string().contains("# Keep here"));
+}

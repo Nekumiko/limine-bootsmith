@@ -5,6 +5,7 @@ use std::path::{Path, PathBuf};
 
 use limine_bootsmith::{
     arch::{EmbeddedCommandLine, FallbackPolicy, HookOptions, KernelOutput, Pkgbase, UkiOptions},
+    build::GeneratorSelection,
     config::{
         EntryTitle,
         semantic::{BootTarget, Firmware, ValidationScope},
@@ -102,10 +103,17 @@ enum InstallationBinding {
 #[derive(Default, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct MenuSettings {
-    kernel_order: Option<Vec<String>>,
+    kernel_order: Option<KernelOrder>,
     profile: Option<String>,
     #[serde(default)]
     group_order: Vec<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(untagged, deny_unknown_fields)]
+enum KernelOrder {
+    Packages(Vec<String>),
+    Patterns { patterns: Vec<String> },
 }
 
 #[derive(Deserialize)]
@@ -151,6 +159,7 @@ impl Settings {
         lock: Option<&'a LockedConfig>,
     ) -> AssetLocation<'a> {
         AssetLocation {
+            day: limine_bootsmith::deployment::layout::Day::now(),
             boot: lock.map_or(self.boot.as_path(), LockedConfig::boot_directory),
             config: lock.map_or(self.config.as_path(), LockedConfig::config_path),
             enrolled_binary: self.enrollment.as_ref().map(|entry| entry.binary.as_path()),
@@ -179,17 +188,6 @@ impl Settings {
         let path = path.unwrap_or(Path::new(SETTINGS));
         match fs::read_to_string(path) {
             Ok(source) => {
-                let raw: toml::Value = toml::from_str(&source)?;
-                if raw
-                    .get("hook")
-                    .and_then(|hook| hook.get("adopt_legacy_title"))
-                    .is_some()
-                {
-                    return Err(io::Error::other(
-                        "remove hook.adopt_legacy_title from settings and use update --reuse-matching-entries for migration",
-                    )
-                    .into());
-                }
                 let mut settings: Self = toml::from_str(&source)?;
                 settings.validate_file()?;
                 let directory = std::path::absolute(
@@ -580,20 +578,25 @@ impl Settings {
         if let Some(retention) = &mut self.retention {
             // Confirmed cleanup must account for every declared menu. An
             // unbound menu will prevent deletion in the retention proof.
-            if !matches!(
-                args.command,
-                Operation::Cleanup {
-                    complete_inventory: true,
-                    ..
-                }
-            ) {
+            if !matches!(args.command, Operation::Storage { .. })
+                && !args.command.prune_all()
+                && !matches!(
+                    args.command,
+                    Operation::Cleanup {
+                        complete_inventory: true,
+                        ..
+                    }
+                )
+            {
                 retention.additional_configs.retain(|path| {
                     path.starts_with(output.join("boot"))
                         || resolve_prospective_path(path)
                             .is_ok_and(|path| path.starts_with(&self.boot))
                 });
             }
-            retention.pinned_backups.clear();
+            retention
+                .pinned_backups
+                .retain(|path| path.starts_with(&self.boot));
             retention.complete_inventory = false;
         }
         if !args.boot_target.is_empty() {
@@ -605,11 +608,17 @@ impl Settings {
         }
         if matches!(
             args.command,
-            Operation::Update { .. } | Operation::Rebuild { .. } | Operation::Reset { .. }
+            Operation::Update { .. }
+                | Operation::Rebuild { .. }
+                | Operation::Reset { .. }
+                | Operation::Cleanup { all: true, .. }
         ) {
             self.hook
                 .get_or_insert_with(HookSettings::default)
                 .producer_store = store;
+            if matches!(args.command, Operation::Cleanup { all: true, .. }) {
+                return Ok(self);
+            }
             self.complete_hook(args)
         } else {
             Ok(self)
@@ -680,7 +689,11 @@ impl Settings {
         } else {
             self.config.clone()
         };
-        let marker = config.with_file_name(limine_bootsmith::deployment::INSTALLATION_MARKER);
+        if !config.starts_with(&boot) {
+            return Err(io::Error::other("config is outside the boot volume").into());
+        }
+        let state = limine_bootsmith::deployment::layout::state(&boot, config.parent().unwrap());
+        let marker = state.join(limine_bootsmith::deployment::INSTALLATION_MARKER);
         let has_marker = marker.try_exists()?;
         let replace = force
             || (first
@@ -688,8 +701,8 @@ impl Settings {
                 && loader == boot.join("EFI/limine/limine_x64.efi")
                 && config == loader.with_file_name("limine.conf"));
         let loader_missing = matches!(loader.symlink_metadata(), Err(error) if error.kind() == io::ErrorKind::NotFound);
-        let has_journal = config
-            .with_file_name(".limine-bootsmith.enrollment")
+        let has_journal = state
+            .join(limine_bootsmith::deployment::layout::JOURNAL)
             .try_exists()?;
         if !has_marker && !explicit {
             if !(bootstrap && (loader_missing || has_journal) || recovery && has_journal) {
@@ -854,9 +867,8 @@ impl Settings {
         self.partition = volume.partn;
         self.esp = Some(identity);
         let fallback = self.boot.join("EFI/BOOT");
-        let managed = self
-            .config
-            .with_file_name(".limine-bootsmith.fallback.toml")
+        let managed = state
+            .join(limine_bootsmith::deployment::layout::FALLBACK)
             .try_exists()?;
         self.efi_fallback.get_or_insert(
             managed
@@ -881,7 +893,7 @@ impl Settings {
     pub fn verify_installed_pair(&self) -> Outcome<()> {
         use limine_bootsmith::config::semantic::Blake2bDigest;
         use limine_bootsmith::deployment::{EfiImage, enrolled_digest, hash_bytes, inspect_config};
-        let config = inspect_config(&self.config)?;
+        let config = inspect_config(Some(&self.boot), &self.config)?;
         super::validate_update_menu(&config, &self.scope()?)?;
         let binary = self
             .loader_path()
@@ -1037,9 +1049,10 @@ impl Settings {
             hook.jobs = args.jobs;
         }
         if let Some(generator) = &args.generator {
-            hook.generator = Some(generator.clone());
-            hook.generators.clear();
-            hook.kernel_generators.clear();
+            hook.generator = Some(GeneratorSelection(vec![generator.clone()]));
+            for rules in self.kernels.values_mut() {
+                rules.generator = None;
+            }
         }
         if hook.group.is_empty() {
             hook.group = os_name().unwrap_or_else(|| "Arch Linux".into());
@@ -1217,9 +1230,9 @@ impl Settings {
                 path.absolutize(directory);
             }
             for path in [
-                &mut hook.mkinitcpio_config,
-                &mut hook.booster_config,
-                &mut hook.dracut_config,
+                &mut hook.mkinitcpio.config,
+                &mut hook.booster.config,
+                &mut hook.dracut.config,
                 &mut hook.microcode,
             ]
             .into_iter()
@@ -1228,8 +1241,10 @@ impl Settings {
                 rebase(path);
             }
             if let Some(uki) = &mut hook.uki {
+                if let Some(UkiCommandLine::File(path)) = &mut uki.cmdline {
+                    rebase(path);
+                }
                 for path in [
-                    &mut uki.cmdline_file,
                     &mut uki.os_release,
                     &mut uki.splash,
                     &mut uki.stub,
@@ -1470,13 +1485,24 @@ impl Settings {
         }
     }
 
-    pub fn hook_options(
+    pub fn hook_options<'a>(
         &self,
         machine: MachineId,
         lock: Option<&LockedConfig>,
-        will_build: bool,
+        selected: impl Iterator<Item = &'a Pkgbase>,
     ) -> Outcome<HookOptions> {
-        self.hook_options_with_source(machine, lock, will_build, Path::new("/etc/kernel/cmdline"))
+        let mut selected = selected.peekable();
+        let will_build = selected.peek().is_some();
+        let mut options = self.hook_options_with_source(
+            machine,
+            lock,
+            will_build,
+            Path::new("/etc/kernel/cmdline"),
+        )?;
+        if will_build {
+            self.select_generators(&mut options, selected, require_program)?;
+        }
+        Ok(options)
     }
 
     fn hook_options_with_source(
@@ -1500,21 +1526,23 @@ impl Settings {
         options.track_generator = true;
         options.menu_update.format_entries = true;
         options.menu_update.order_groups_by_priority = true;
-        options.legacy_generator = hook.legacy_generator.clone();
-        options.menu_update.generator_order = hook.generator_names().map(str::to_owned).collect();
-        options.menu_update.kernel_generator_order = hook
-            .kernel_generators
+        if let Some(selection) = &hook.generator {
+            options.menu_update.generator_order.clone_from(&selection.0);
+        }
+        options.menu_update.kernel_generator_order = options
+            .kernel_rules
             .iter()
-            .map(|(kernel, generators)| {
-                Ok((kernel.parse::<Pkgbase>()?.kernel_id(), generators.clone()))
-            })
-            .collect::<Outcome<_>>()?;
-        if self.menu.kernel_order.is_some() || hook.order.is_empty() {
-            let first = self
-                .menu
-                .kernel_order
+            .filter_map(|(id, rules)| Some((id.clone(), rules.generator.as_ref()?.0.clone())))
+            .collect();
+        if let Some(KernelOrder::Patterns { patterns }) = &self.menu.kernel_order {
+            options.menu_update.ordering = ManagedOrder::BootOrder(patterns.clone());
+        } else {
+            let packages = match &self.menu.kernel_order {
+                Some(KernelOrder::Packages(names)) => names.as_slice(),
+                _ => &[],
+            };
+            let first = packages
                 .iter()
-                .flatten()
                 .map(|name| Ok(name.parse::<Pkgbase>()?.kernel_id()))
                 .collect::<Outcome<_>>()?;
             let profile = self.menu.profile.as_deref().or_else(|| {
@@ -1570,7 +1598,12 @@ impl Settings {
             let stored = if let Some(lock) = lock {
                 lock.read_state(&key)?
             } else {
-                limine_bootsmith::deployment::preview_state(&self.boot, self.esp.as_ref(), &key)?
+                limine_bootsmith::deployment::preview_state(
+                    &self.boot,
+                    &self.config,
+                    self.esp.as_ref(),
+                    &key,
+                )?
             };
             if let Some(stored) = stored {
                 options.command_line = Some(std::str::from_utf8(&stored)?.parse()?);
@@ -1580,7 +1613,7 @@ impl Settings {
                 } else if let Some(lock) = lock {
                     lock.read()
                 } else {
-                    limine_bootsmith::deployment::inspect_config(&self.config)
+                    limine_bootsmith::deployment::inspect_config(Some(&self.boot), &self.config)
                 };
                 let mut lines = std::collections::BTreeSet::new();
                 if let Ok(document) = &document {
@@ -1643,17 +1676,32 @@ impl Settings {
         fs::File::open(dir)?.sync_all()
     }
 
-    pub fn select_generator(&self, options: &mut HookOptions, required: bool) -> Outcome<()> {
-        if required && self.initial_installation {
-            for name in self.hook.as_ref().unwrap().all_generator_names() {
-                require_program(name)?;
-            }
+    fn select_generators<'a>(
+        &self,
+        options: &mut HookOptions,
+        selected: impl Iterator<Item = &'a Pkgbase>,
+        check: impl Fn(&str) -> io::Result<()>,
+    ) -> Outcome<()> {
+        if options.menu_update.generator_order.is_empty() {
+            options.menu_update.generator_order = SUPPORTED_GENERATORS
+                .into_iter()
+                .filter(|name| check(name).is_ok())
+                .map(str::to_owned)
+                .collect();
         }
-        if required && options.menu_update.generator_order.is_empty() {
-            options
-                .menu_update
-                .generator_order
-                .push(detect_generator()?.into());
+        let mut checked = std::collections::BTreeSet::new();
+        for base in selected {
+            let names = options.generator_order(base);
+            if names.is_empty() {
+                return Err(io::Error::other("no initramfs generator is installed").into());
+            }
+            if self.initial_installation {
+                for name in names {
+                    if checked.insert(name) {
+                        check(name)?;
+                    }
+                }
+            }
         }
         Ok(())
     }
@@ -1675,35 +1723,48 @@ impl Settings {
             microcode.search.push(self.boot.clone());
         }
         microcode.image.clone_from(&hook.microcode);
-        let mut seen = std::collections::BTreeSet::new();
         options
-            .menu_update
-            .generator_order
-            .iter()
-            .map(String::as_str)
-            .chain(hook.all_generator_names())
-            .filter(|&name| seen.insert(name))
+            .generator_names()
             .map(|name| -> Box<dyn limine_bootsmith::arch::BuildRunner> {
                 match name {
                     "booster" => Box::new(Booster {
-                        config: hook.booster_config.clone(),
+                        config: hook.booster.config.clone(),
                         modules: Some(hook.modules.clone()),
                         microcode: microcode.clone(),
                         ..Booster::default()
                     }),
                     "dracut" => Box::new(Dracut {
-                        config: hook.dracut_config.clone(),
+                        config: hook.dracut.config.clone(),
                         microcode: microcode.clone(),
-                        native_uki: hook.dracut_native_uki,
+                        native_uki: hook.dracut.native_uki,
                         ..Dracut::default()
                     }),
-                    _ => Box::new(limine_bootsmith::arch::Mkinitcpio {
-                        config: hook.mkinitcpio_config.clone(),
+                    "mkinitcpio" => Box::new(limine_bootsmith::arch::Mkinitcpio {
+                        config: hook.mkinitcpio.config.clone(),
                         ..limine_bootsmith::arch::Mkinitcpio::default()
                     }),
+                    _ => unreachable!("validated generator"),
                 }
             })
             .collect()
+    }
+
+    pub fn retention_for(&self, operation: &Operation) -> Outcome<RetentionPolicy> {
+        let mut policy = self.retention.clone().unwrap_or_default();
+        if operation.prune_all() {
+            let defaults = HookSettings::default();
+            let hook = self.hook.as_ref().unwrap_or(&defaults);
+            policy.prune_all(hook.producer_store.clone(), hook.machine()?);
+        } else if matches!(
+            operation,
+            Operation::Cleanup {
+                complete_inventory: true,
+                ..
+            }
+        ) {
+            policy.complete_inventory = true;
+        }
+        Ok(policy)
     }
 
     pub fn minimum_free(&self) -> Outcome<u64> {
@@ -1819,41 +1880,38 @@ impl EnrollmentSettings {
     }
 }
 
-#[derive(Deserialize)]
+#[derive(Default, Deserialize)]
 #[serde(deny_unknown_fields)]
+struct GeneratorSettings {
+    config: Option<PathBuf>,
+}
+
+#[derive(Default, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+struct DracutSettings {
+    config: Option<PathBuf>,
+    native_uki: bool,
+}
+
+#[derive(Deserialize)]
+#[serde(default, deny_unknown_fields)]
 pub(super) struct HookSettings {
     machine: Option<String>,
-    #[serde(default)]
     group: String,
-    #[serde(default = "kernel_modules")]
     pub modules: PathBuf,
-    #[serde(default = "kernel_store")]
     pub producer_store: PathBuf,
-    pub generator: Option<String>,
-    #[serde(default)]
-    generators: Vec<String>,
-    #[serde(default)]
-    kernel_generators: BTreeMap<String, Vec<String>>,
-    legacy_generator: Option<String>,
+    generator: Option<GeneratorSelection>,
     jobs: Option<std::num::NonZeroUsize>,
-    pub mkinitcpio_config: Option<PathBuf>,
-    booster_config: Option<PathBuf>,
-    dracut_config: Option<PathBuf>,
+    mkinitcpio: GeneratorSettings,
+    booster: GeneratorSettings,
+    dracut: DracutSettings,
     microcode: Option<PathBuf>,
-    #[serde(default)]
-    dracut_native_uki: bool,
-    #[serde(default)]
-    fallback: bool,
-    #[serde(default)]
-    fallback_kernels: Vec<String>,
-    #[serde(default)]
+    fallback: FallbackSetting,
     early_initrds: Vec<AssetSource>,
     cmdline: Option<String>,
     uki: Option<UkiSettings>,
     #[serde(skip)]
     reuse_matching_entries: bool,
-    #[serde(default)]
-    order: Vec<String>,
 }
 
 fn kernel_modules() -> PathBuf {
@@ -1872,22 +1930,16 @@ impl Default for HookSettings {
             modules: kernel_modules(),
             producer_store: kernel_store(),
             generator: None,
-            generators: Vec::new(),
-            kernel_generators: BTreeMap::new(),
-            legacy_generator: None,
             jobs: None,
-            mkinitcpio_config: None,
-            fallback: false,
-            fallback_kernels: Vec::new(),
-            booster_config: None,
-            dracut_config: None,
+            mkinitcpio: Default::default(),
+            fallback: Default::default(),
+            booster: Default::default(),
+            dracut: Default::default(),
             microcode: None,
-            dracut_native_uki: false,
             early_initrds: Vec::new(),
             cmdline: None,
             uki: None,
             reuse_matching_entries: false,
-            order: Vec::new(),
         }
     }
 }
@@ -1912,8 +1964,10 @@ fn verify_snapshot_file(path: &Path) -> io::Result<()> {
     )))
 }
 
+const SUPPORTED_GENERATORS: [&str; 3] = ["mkinitcpio", "booster", "dracut"];
+
 fn require_installed_adapter(name: &str) -> Outcome<()> {
-    if matches!(name, "mkinitcpio" | "booster" | "dracut") {
+    if SUPPORTED_GENERATORS.contains(&name) {
         Ok(())
     } else {
         Err(io::Error::other(format!(
@@ -2015,28 +2069,6 @@ fn require_program(program: &str) -> io::Result<()> {
         )))
     }
 }
-fn detect_generator() -> Outcome<&'static str> {
-    let candidates: Vec<_> = ["mkinitcpio", "booster", "dracut"]
-        .into_iter()
-        .filter(|program| require_program(program).is_ok())
-        .collect();
-    match candidates.as_slice() {
-        [generator] => Ok(generator),
-        _ if candidates.contains(&"mkinitcpio")
-            && fs::read_to_string("/etc/pacman.d/hooks/90-mkinitcpio-install.hook")
-                .is_ok_and(|s| s.contains("limine-bootsmith-hook rebuild")) =>
-        {
-            Ok("mkinitcpio")
-        }
-        [] => Err(io::Error::other("no initramfs generator is installed").into()),
-        _ => Err(io::Error::other(format!(
-            "found multiple initramfs generators ({}); configure hook.generator",
-            candidates.join(", ")
-        ))
-        .into()),
-    }
-}
-
 fn os_name() -> Option<String> {
     os_release_value("PRETTY_NAME")
 }
@@ -2054,70 +2086,57 @@ fn os_release_value(key: &str) -> Option<String> {
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct UkiSettings {
-    #[serde(default)]
-    system_cmdline: bool,
-    cmdline_file: Option<PathBuf>,
+    cmdline: Option<UkiCommandLine>,
     os_release: Option<PathBuf>,
     splash: Option<PathBuf>,
     stub: Option<PathBuf>,
     ukify_config: Option<PathBuf>,
 }
 
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum UkiCommandLine {
+    System(bool),
+    File(PathBuf),
+}
+
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum FallbackSetting {
+    Enabled(bool),
+    Kernels(Vec<String>),
+}
+
+impl Default for FallbackSetting {
+    fn default() -> Self {
+        Self::Enabled(false)
+    }
+}
+
 impl HookSettings {
-    pub fn generator_names(&self) -> impl Iterator<Item = &str> {
-        self.generator
-            .iter()
-            .chain(&self.generators)
-            .map(String::as_str)
-    }
-
-    pub fn all_generator_names(&self) -> impl Iterator<Item = &str> {
-        let mut seen = std::collections::BTreeSet::new();
-        self.generator_names()
-            .chain(
-                self.kernel_generators
-                    .values()
-                    .flatten()
-                    .map(String::as_str),
-            )
-            .filter(move |name| seen.insert(*name))
-    }
-
     fn validate(&self) -> Outcome<()> {
-        for name in self
-            .all_generator_names()
-            .chain(self.legacy_generator.as_deref())
-        {
-            require_installed_adapter(name)?;
-        }
-        if self.generator.is_some() && !self.generators.is_empty() {
-            return Err(io::Error::other("choose either hook.generator or hook.generators").into());
-        }
-        if self
-            .generators
-            .iter()
-            .collect::<std::collections::BTreeSet<_>>()
-            .len()
-            != self.generators.len()
-        {
-            return Err(io::Error::other("hook.generators contains a duplicate generator").into());
-        }
-        for (kernel, generators) in &self.kernel_generators {
-            kernel.parse::<Pkgbase>()?;
-            if generators.is_empty()
-                || generators
-                    .iter()
-                    .collect::<std::collections::BTreeSet<_>>()
-                    .len()
-                    != generators.len()
-            {
-                return Err(io::Error::other(format!(
-                    "hook.kernel_generators.{kernel} needs a nonempty list of distinct generators"
-                ))
-                .into());
+        if let Some(selection) = &self.generator {
+            for name in &selection.0 {
+                require_installed_adapter(name)?;
             }
         }
+        if let FallbackSetting::Kernels(names) = &self.fallback {
+            for name in names {
+                name.parse::<Pkgbase>()?;
+            }
+        }
+        if self.cmdline.is_some() && self.uki_source().is_some() {
+            return Err(io::Error::other("choose either hook.cmdline or hook.uki.cmdline").into());
+        }
         Ok(())
+    }
+
+    fn uki_source(&self) -> Option<&UkiCommandLine> {
+        self.uki
+            .as_ref()?
+            .cmdline
+            .as_ref()
+            .filter(|source| !matches!(source, UkiCommandLine::System(false)))
     }
 
     pub fn machine(&self) -> Outcome<MachineId> {
@@ -2137,38 +2156,24 @@ impl HookSettings {
             .or(system_line.as_ref())
             .map(|value| value.parse())
             .transpose()?;
-        if self.fallback && !self.fallback_kernels.is_empty() {
-            return Err(
-                io::Error::other("choose either hook.fallback or hook.fallback_kernels").into(),
-            );
-        }
-        options.fallback = if self.fallback {
-            FallbackPolicy::All
-        } else {
-            FallbackPolicy::Kernels(
-                self.fallback_kernels
+        options.fallback = match &self.fallback {
+            FallbackSetting::Enabled(true) => FallbackPolicy::All,
+            FallbackSetting::Enabled(false) => FallbackPolicy::Disabled,
+            FallbackSetting::Kernels(names) => FallbackPolicy::Kernels(
+                names
                     .iter()
                     .map(|base| base.parse::<Pkgbase>())
                     .collect::<Result<_, _>>()?,
-            )
+            ),
         };
         if let Some(uki) = &self.uki {
-            if usize::from(uki.system_cmdline)
-                + usize::from(uki.cmdline_file.is_some())
-                + usize::from(options.command_line.is_some())
-                > 1
-            {
-                return Err(io::Error::other("choose one UKI command-line source").into());
-            }
-            let command_line = if uki.system_cmdline {
-                EmbeddedCommandLine::System
-            } else if let Some(path) = &uki.cmdline_file {
-                EmbeddedCommandLine::File(path.clone())
-            } else {
-                options
+            let command_line = match self.uki_source() {
+                Some(UkiCommandLine::System(_)) => EmbeddedCommandLine::System,
+                Some(UkiCommandLine::File(path)) => EmbeddedCommandLine::File(path.clone()),
+                None => options
                     .command_line
                     .take()
-                    .map_or(EmbeddedCommandLine::Disabled, EmbeddedCommandLine::Text)
+                    .map_or(EmbeddedCommandLine::Disabled, EmbeddedCommandLine::Text),
             };
             options.output = KernelOutput::Uki(UkiOptions {
                 command_line,
@@ -2182,13 +2187,11 @@ impl HookSettings {
     }
 
     fn system_line(&self, recovery: bool, path: &Path) -> Outcome<Option<String>> {
-        let uki_cmdline = self.uki.as_ref().and_then(|uki| {
-            if uki.system_cmdline {
-                Some(path)
-            } else {
-                uki.cmdline_file.as_deref()
-            }
-        });
+        let uki_cmdline = match self.uki_source() {
+            Some(UkiCommandLine::System(_)) => Some(path),
+            Some(UkiCommandLine::File(file)) => Some(file.as_path()),
+            None => None,
+        };
         if recovery && let Some(path) = uki_cmdline {
             verify_snapshot_file(path)?;
         }
@@ -2214,9 +2217,6 @@ impl HookSettings {
             HookOptions::new(ManagedGroup::new(machine, EntryTitle::new(&self.group)?)?);
         if self.reuse_matching_entries {
             options.menu_update.adoption = AdoptionPolicy::UniqueLegacyTitle;
-        }
-        if !self.order.is_empty() {
-            options.menu_update.ordering = ManagedOrder::BootOrder(self.order.clone());
         }
         Ok(options)
     }
@@ -2309,16 +2309,18 @@ mod tests {
     }
 
     #[test]
-    fn legacy_per_kernel_generators_work_with_both_global_forms() {
+    fn per_kernel_generators_work_with_both_global_forms() {
         let machine = "0123456789abcdef0123456789abcdef".parse().unwrap();
-        for global in ["generator = 'booster'", "generators = ['booster']"] {
+        for global in ["generator = 'booster'", "generator = ['booster']"] {
             let settings: Settings = toml::from_str(&format!(
                 "[hook]\ngroup = 'CachyOS'\ncmdline = 'rw'\n{global}\n\
-                 [hook.kernel_generators]\n'linux-lts.1+test' = ['mkinitcpio', 'dracut']\n"
+                 [kernels.'linux-lts.1+test']\ngenerator = ['mkinitcpio', 'dracut']\n"
             ))
             .unwrap();
             settings.validate_file().unwrap();
-            let options = settings.hook_options(machine, None, true).unwrap();
+            let options = settings
+                .hook_options_with_source(machine, None, true, Path::new("/etc/kernel/cmdline"))
+                .unwrap();
             assert_eq!(
                 options.generator_order(&"linux".parse().unwrap()),
                 ["booster"]
@@ -2328,6 +2330,31 @@ mod tests {
                 ["mkinitcpio", "dracut"]
             );
         }
+    }
+
+    #[test]
+    fn initial_installation_only_requires_selected_generators() {
+        let mut settings: Settings = toml::from_str(
+            "[hook]\ngroup='Trial'\ncmdline='rw'\ngenerator='dracut'\n[kernels.linux]\ngenerator='booster'\n[kernels.linux-lts]\ngenerator='mkinitcpio'"
+        ).unwrap();
+        settings.initial_installation = true;
+        let machine = "0123456789abcdef0123456789abcdef".parse().unwrap();
+        let mut options = settings
+            .hook_options_with_source(machine, None, true, Path::new("/etc/kernel/cmdline"))
+            .unwrap();
+        let linux = "linux".parse().unwrap();
+        settings
+            .select_generators(&mut options, std::iter::once(&linux), |name| {
+                assert_eq!(name, "booster");
+                Ok(())
+            })
+            .unwrap();
+        let error = settings
+            .select_generators(&mut options, std::iter::once(&linux), |name| {
+                Err(io::Error::other(name.to_owned()))
+            })
+            .unwrap_err();
+        assert_eq!(error.to_string(), "booster");
     }
 
     #[test]
@@ -2366,7 +2393,7 @@ mod tests {
         );
         assert_eq!(
             settings
-                .hook_options(machine, None, true)
+                .hook_options_with_source(machine, None, true, Path::new("/etc/kernel/cmdline"))
                 .unwrap()
                 .command_line
                 .unwrap()
@@ -2434,12 +2461,48 @@ mod tests {
     }
 
     #[test]
-    fn old_title_setting_points_to_the_migration_command() {
+    fn generator_and_uki_paths_resolve_from_settings_directory() {
         let temp = tempfile::tempdir().unwrap();
         let path = temp.path().join("settings.toml");
-        fs::write(&path, "[hook]\nadopt_legacy_title = true\n").unwrap();
-        let error = Settings::load(Some(&path)).err().unwrap().to_string();
-        assert!(error.contains("update --reuse-matching-entries"));
+        fs::write(
+            &path,
+            r#"
+[hook]
+group = "Trial"
+[hook.mkinitcpio]
+config = "mkinitcpio.conf"
+[hook.booster]
+config = "booster.yaml"
+[hook.dracut]
+config = "dracut.conf"
+native_uki = true
+[hook.uki]
+cmdline = "cmdline"
+[menu]
+kernel_order = { patterns = ["linux-lts.*", "*"] }
+"#,
+        )
+        .unwrap();
+        let settings = Settings::load(Some(&path)).unwrap().unwrap();
+        let hook = settings.hook.as_ref().unwrap();
+        assert_eq!(
+            hook.mkinitcpio.config,
+            Some(temp.path().join("mkinitcpio.conf"))
+        );
+        assert_eq!(hook.booster.config, Some(temp.path().join("booster.yaml")));
+        assert_eq!(hook.dracut.config, Some(temp.path().join("dracut.conf")));
+        assert!(hook.dracut.native_uki);
+        let machine = "0123456789abcdef0123456789abcdef".parse().unwrap();
+        let options = settings
+            .hook_options_with_source(machine, None, true, Path::new("/etc/kernel/cmdline"))
+            .unwrap();
+        assert_eq!(
+            options.menu_update.ordering,
+            ManagedOrder::BootOrder(vec!["linux-lts.*".into(), "*".into()])
+        );
+        assert!(matches!(options.output, KernelOutput::Uki(UkiOptions {
+            command_line: EmbeddedCommandLine::File(file), ..
+        }) if file == temp.path().join("cmdline")));
     }
 
     #[test]
@@ -2477,7 +2540,7 @@ mod tests {
         assert!(settings.loader_path().is_none());
         assert!(settings.targets.is_empty());
         assert!(settings.esp.is_none());
-        assert!(!boot.join(".limine-bootsmith.lock").exists());
+        assert!(!boot.join("EFI/Bootsmith/.state/lock").exists());
         assert_eq!(fs::read(&alternate).unwrap(), b"fixture");
 
         settings.config.clone_from(&primary);
@@ -2556,7 +2619,7 @@ mod baseline_tests {
     fn inferred_arguments_keep_root_and_drop_transient_inputs() {
         let args =
             "root=UUID=root rd.luks.name=uuid=crypt resume=/dev/mapper/swap rootflags=subvol=@ rw";
-        assert_eq!(normal_command_line(&format!("BOOT_IMAGE=/vmlinuz {args} initrd=/amd-ucode.img initrd=/initramfs-linux.img -- debug")).unwrap(),format!("{args} initrd=/amd-ucode.img"));
+        assert_eq!(normal_command_line(&format!("BOOT_IMAGE=/vmlinuz {args} initrd=/amd-ucode.img initrd=/initramfs/linux.img -- debug")).unwrap(),format!("{args} initrd=/amd-ucode.img"));
         for suspect in [
             "archisobasedir=arch",
             "systemd.unit=rescue.target",

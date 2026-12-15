@@ -1242,7 +1242,7 @@ mod tests {
         let switched = run(&automatic, vec![windows()]).to_string();
         assert_eq!(switched.matches("//Windows Boot Manager").count(), 1);
         assert!(switched.contains("protocol: efi_boot_entry"));
-        assert!(!switched.contains("kernel-id=windows-"));
+        assert!(!switched.contains("#@bootsmith entry windows-"));
 
         let selected = Document::parse(&format!(
             "default_entry: Other operating systems/Windows Boot Manager\n{automatic}"

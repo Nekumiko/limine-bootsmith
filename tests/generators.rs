@@ -150,7 +150,7 @@ printf 'initrd for %s\n' "$version" > "$1"
             };
             assert_eq!(initrds, [early[0].clone(), microcode.clone(), destination]);
             let key = KernelKey::new(build.kernel.id, build.variant)
-                .with_generator(build.generator.unwrap(), false)
+                .with_generator(build.generator.unwrap())
                 .unwrap();
             let entry = ProducedEntry::new(
                 key.clone(),

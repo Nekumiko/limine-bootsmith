@@ -236,10 +236,10 @@ fn snapshot_removes_legacy_kernels_and_selects_a_rebuilt_default() {
             &test.config,
             format!(
                 "timeout: 0\ndefault_entry: {old_default}\n\
-                 /+Arch Linux\ncomment: machine-id={MACHINE}\n\
-                 //Linux Old\ncomment: kernel-id=linux-old\nprotocol: linux\npath: boot():/obsolete\n\
-                 //CachyOS Recovery\ncomment: kernel-id=cachyos-recovery\nprotocol: linux\npath: boot():/recover\n\
-                 //Vendor EFI\ncomment: kernel-id=vendor\nprotocol: efi\npath: boot():/vendor.efi\n\
+                 /+Arch Linux\n#@bootsmith group {MACHINE}\n\
+                 //Linux Old\n#@bootsmith entry linux-old\nprotocol: linux\npath: boot():/obsolete\n\
+                 //CachyOS Recovery\n#@bootsmith entry cachyos-recovery\nprotocol: linux\npath: boot():/recover\n\
+                 //Vendor EFI\n#@bootsmith entry vendor\nprotocol: efi\npath: boot():/vendor.efi\n\
                  /Windows\nprotocol: efi\npath: boot():/windows.efi\n\
                  /Missing EFI\nprotocol: efi\npath: boot():/missing.efi\n\
                  /Missing firmware entry\nprotocol: efi_boot_entry\nentry: Missing\n"
@@ -302,7 +302,7 @@ fn malformed_snapshot_metadata_is_distinguished_from_io_failures() {
     let options = HookOptions::new(group());
     for (machine, kernel) in [("invalid", "linux"), (MACHINE, "??")] {
         fs::write(&test.config, format!(
-            "/Arch Linux\ncomment: machine-id={machine}\n//Linux\ncomment: kernel-id={kernel}\nprotocol: linux\npath: boot():/kernel\n"
+            "/Arch Linux\n#@bootsmith group {machine}\n//Linux\n#@bootsmith entry {kernel}\nprotocol: linux\npath: boot():/kernel\n"
         )).unwrap();
         let lock = test.lock();
         let mut runner = FakeBuilder::default();
@@ -339,7 +339,7 @@ fn malformed_snapshot_metadata_is_distinguished_from_io_failures() {
 }
 
 #[test]
-fn multiple_generators_validate_identities_before_building_and_migrate_only_explicitly() {
+fn multiple_generators_require_unambiguous_identities_before_building() {
     let test = TestEsp::new();
     test.install("6.1", "linux");
     let inventory = KernelInventory::discover(&test.modules).unwrap();
@@ -413,8 +413,8 @@ fn multiple_generators_validate_identities_before_building_and_migrate_only_expl
     let result = update(&options, &mut [&mut mkinitcpio, &mut booster]).unwrap();
     assert!(result.failures.is_empty());
     let current = lock.read().unwrap().to_string();
-    assert!(current.contains("kernel-id=linux.mkinitcpio"));
-    assert!(current.contains("kernel-id=linux.booster"));
+    assert!(current.contains("#@bootsmith entry linux/mkinitcpio"));
+    assert!(current.contains("#@bootsmith entry linux/booster"));
 
     fs::write(&test.config, b"# reset fixture\n").unwrap();
     update(&options, &mut [&mut mkinitcpio]).unwrap();
@@ -422,25 +422,17 @@ fn multiple_generators_validate_identities_before_building_and_migrate_only_expl
     assert!(
         legacy
             .lines()
-            .any(|line| line.trim_end().ends_with("kernel-id=linux"))
+            .any(|line| line.trim_end().ends_with("#@bootsmith entry linux"))
     );
     let builds = mkinitcpio.1.built.len();
     assert!(
         update(&options, &mut [&mut mkinitcpio, &mut booster])
             .unwrap_err()
             .to_string()
-            .contains("hook.legacy_generator")
+            .contains("lacks generator metadata")
     );
     assert_eq!(mkinitcpio.1.built.len(), builds);
     assert_eq!(lock.read().unwrap().to_string(), legacy);
-    options.legacy_generator = Some("mkinitcpio".into());
-    let result = update(&options, &mut [&mut mkinitcpio, &mut booster]).unwrap();
-    assert!(result.failures.is_empty());
-    let migrated = lock.read().unwrap().to_string();
-    assert!(migrated.contains("kernel-id=linux bootsmith-base=linux"));
-    assert!(migrated.contains("bootsmith-generator=mkinitcpio"));
-    assert!(migrated.contains("kernel-id=linux.booster"));
-    assert!(!migrated.contains("kernel-id=linux.mkinitcpio"));
 }
 
 #[test]
@@ -626,7 +618,7 @@ fn install_upgrade_unit_failure_shared_rebuild_and_post_transaction_removal() {
         fs::read(test.esp.join(initrds[0].trim_start_matches('/'))).unwrap(),
         b"early intel microcode"
     );
-    assert!(initrds[1].contains("/initramfs-"));
+    assert!(initrds[1].contains("/initramfs/"));
     assert_eq!(
         linux.command_line().unwrap().unwrap().value,
         "root=/dev/example quiet quiet option=a option=b option=a mode=\"quoted value\""
@@ -710,6 +702,11 @@ fn install_upgrade_unit_failure_shared_rebuild_and_post_transaction_removal() {
         .unwrap()
         .unwrap();
     assert_eq!(old_kernel.value.uri(), new_kernel.value.uri());
+    assert_eq!(
+        updated.to_string().matches("comment: Linux 6.1\n").count(),
+        2
+    );
+    assert!(!updated.to_string().contains("comment: Linux 6.3"));
     assert!(new_view.entries().any(|entry| entry.title() == "linux-lts"));
 
     // The failed kernel's normal and fallback outputs now succeed together.
@@ -744,6 +741,14 @@ fn install_upgrade_unit_failure_shared_rebuild_and_post_transaction_removal() {
             .is_empty()
     );
     let updated = lock.read().unwrap();
+    assert_eq!(
+        updated
+            .to_string()
+            .matches("comment: Linux 6.3 · UKI\n")
+            .count(),
+        2
+    );
+    assert!(!updated.to_string().contains("comment: Linux 6.1"));
     assert_digests(&test.esp, &updated);
     assert_digests(&test.esp, &lock.read_rollback().unwrap().unwrap());
     assert_eq!(
@@ -891,6 +896,40 @@ fn fat_image_publication() {
         }),
         "the test directory must be a mounted VFAT volume"
     );
+    let test = TestEsp::under(&path);
+    for (name, alias) in [("EFI/Custom", "EFI/custom"), ("EFI/limine", "efi/LIMINE")] {
+        let dir = test.esp.join(name);
+        fs::create_dir_all(&dir).unwrap();
+        let config = dir.join("limine.conf");
+        fs::write(&config, "# active\n").unwrap();
+        let lock = LockedConfig::acquire(&test.esp, &config).unwrap();
+        let (asset, menu) = asset_and_config(&test, name.as_bytes());
+        lock.publish(
+            &lock.read().unwrap(),
+            &menu,
+            std::slice::from_ref(&asset),
+            &mut NoObserver,
+        )
+        .unwrap();
+        drop(lock);
+        let alias = test.esp.join(alias).join("limine.conf");
+        let lock = LockedConfig::acquire(&test.esp, &alias).unwrap();
+        assert_eq!(
+            lock.resolve_asset_collision(asset.clone())
+                .unwrap()
+                .relative_path(),
+            asset.relative_path()
+        );
+        fs::write(
+            layout::state(&test.esp, &dir).join(layout::JOURNAL),
+            "pending",
+        )
+        .unwrap();
+        assert!(matches!(
+            require_no_pending_enrollment(Some(&test.esp), &alias),
+            Err(PublishError::PendingEnrollment)
+        ));
+    }
     publication_retry(&TestEsp::under(&path));
     enrolled_failure_matrix(|| TestEsp::under(&path));
     enrolled_retention(&TestEsp::under(&path));
@@ -1161,8 +1200,7 @@ fn enrolled_failure_matrix(make: impl Fn() -> TestEsp) {
             .unwrap()
             .apply(&mut |stage, path: &Path| {
                 if step == stage
-                    && (step != PublishStep::JournalSynced
-                        || path.join(".limine-bootsmith.enrollment").is_file())
+                    && (step != PublishStep::JournalSynced || path.join("pending.toml").is_file())
                 {
                     return Err(io::Error::other("interrupted before cleanup"));
                 }
@@ -1170,7 +1208,7 @@ fn enrolled_failure_matrix(make: impl Fn() -> TestEsp) {
             });
         assert!(fail.is_err());
         assert!(matches!(lock.read(), Err(PublishError::PendingEnrollment)));
-        let pairs = test.esp.join(".limine-bootsmith-backups");
+        let pairs = test.esp.join("EFI/Bootsmith/.state/root/backups");
         let backups = fs::read_dir(pairs)
             .unwrap()
             .map(Result::unwrap)
@@ -1333,7 +1371,7 @@ fn recovery_rejects_foreign_config_volume_and_efi_path_before_writing() {
         scope: &scope,
         resolver: &resolver,
     };
-    let journal = test.esp.join(".limine-bootsmith.enrollment");
+    let journal = test.esp.join("EFI/Bootsmith/.state/root/pending.toml");
     let result = lock
         .prepare(PublicationRequest {
             before: &before,
@@ -1378,7 +1416,8 @@ fn recovery_rejects_foreign_config_volume_and_efi_path_before_writing() {
 
     let foreign = TestEsp::new();
     fs::write(foreign.esp.join("BOOTX64.EFI"), &old_image).unwrap();
-    let copied = foreign.esp.join(journal.file_name().unwrap());
+    let copied = foreign.esp.join(journal.strip_prefix(&test.esp).unwrap());
+    fs::create_dir_all(copied.parent().unwrap()).unwrap();
     fs::write(&copied, &pending).unwrap();
     assert!(matches!(
         foreign
@@ -1625,6 +1664,7 @@ fn menu_only_update_skips_initrd_setup_even_with_an_installed_kernel() {
         &mut [&mut FakeBuilder::default()],
         &mut NoObserver,
         PreparedHook {
+            reserved: &[],
             menu: &menu,
             baseline: ObservedConfig {
                 bytes: Some(text.as_bytes()),
@@ -1779,7 +1819,20 @@ fn enrolled_retention(test: &TestEsp) {
     assert!(!assets[1].exists()); // superseded and outside the rollback budget
     assert!(assets[2].is_file()); // retained previous
     assert!(assets[3].is_file()); // active
+    policy.keep_previous = 0;
+    let report = lock
+        .prune(context, &policy, false, &mut NoObserver)
+        .unwrap();
+    assert!(report.assets.removed.contains(&assets[2]));
+    assert!(!assets[2].exists());
+    assert!(assets[0].is_file() && assets[3].is_file());
     assert!(pinned_path.unwrap().is_dir());
+    assert!(
+        !lock
+            .prune(context, &policy, false, &mut NoObserver)
+            .unwrap()
+            .changed()
+    );
     assert_digests(&test.esp, &lock.read().unwrap());
 }
 
@@ -1794,7 +1847,7 @@ fn enrolled_boundary_matrix(make: impl Fn() -> TestEsp) {
         let test = make();
         let lock = test.lock();
         let binary = test.esp.join("BOOTX64.EFI");
-        let pair_store = test.esp.join(".limine-bootsmith-backups");
+        let pair_store = test.esp.join("EFI/Bootsmith/.state/root/backups");
         let before = lock.read().unwrap();
         fs::write(&binary, image(hash_bytes(before.to_string().as_bytes()))).unwrap();
         let (asset, candidate) = asset_and_config(&test, b"kernel");
@@ -2045,7 +2098,7 @@ fn signed_limine_image_embeds_exact_config_bytes() {
         }),
         replacement: Some(package.clone()),
     });
-    let config = inspect_config(&plain.config).unwrap();
+    let config = inspect_config(Some(&plain.esp), &plain.config).unwrap();
     let request = || PublicationRequest {
         before: &config,
         candidate: &config,
@@ -2151,7 +2204,7 @@ fn older_journal_is_rejected_without_changing_the_active_config() {
     let test = TestEsp::new();
     let before = fs::read(&test.config).unwrap();
     let lock = test.lock();
-    let journal = test.esp.join(".limine-bootsmith.enrollment");
+    let journal = test.esp.join("EFI/Bootsmith/.state/root/pending.toml");
     let obsolete = b"bootsmith-enrollment-1\nBOOTX64.EFI\n";
     fs::write(&journal, obsolete).unwrap();
     assert!(matches!(
@@ -2326,9 +2379,9 @@ fn application_state_keys_cannot_address_transaction_files() {
     for key in [
         "../limine.conf",
         "limine.conf",
-        ".limine-bootsmith.lock",
-        ".limine-bootsmith.enrollment",
-        ".limine-bootsmith.assets.toml",
+        "EFI/Bootsmith/.state/lock",
+        "EFI/Bootsmith/.state/root/pending.toml",
+        "EFI/Bootsmith/.state/root/inventory.toml",
         "other/file",
     ] {
         assert!(lock.write_state(key, Some(b"bad data")).is_err());
@@ -2393,12 +2446,12 @@ fn a_covering_bind_mount_cannot_receive_deployment_writes() {
     mount(&nested);
     assert!(LockedConfig::acquire(&test.esp, &nested.join("limine.conf")).is_err());
     unmount(&nested);
-    assert!(!test.esp.join(".limine-bootsmith.lock").exists());
+    assert!(!test.esp.join("EFI/Bootsmith/.state/lock").exists());
 
     let lock = test.lock();
     let before = lock.read().unwrap();
     let (artifact, candidate) = asset_and_config(&test, b"remains on original filesystem");
-    let asset_directory = test.esp.join("EFI/Bootsmith/Assets");
+    let asset_directory = test.esp.join("EFI/Bootsmith/kernels");
     fs::create_dir_all(&asset_directory).unwrap();
     mount(&asset_directory);
     assert!(
@@ -2582,7 +2635,7 @@ fn fat_identity_survives_device_renumbering_and_v2_conversion() {
         assert!(
             LockedConfig::acquire_bound(&boot, &boot.join("limine.conf"), Some(&identity)).is_err()
         );
-        assert!(!boot.join(".limine-bootsmith.lock").exists());
+        assert!(!boot.join("EFI/Bootsmith/.state/lock").exists());
         let mut fixture = LoopFixture {
             image: &disk_image,
             mount: &boot,
@@ -2649,7 +2702,7 @@ fn fat_identity_survives_device_renumbering_and_v2_conversion() {
         assert!(interrupted.is_err());
         drop(lock);
         fixture.remount();
-        let journal = boot.join(".limine-bootsmith.enrollment");
+        let journal = boot.join("EFI/Bootsmith/.state/root/pending.toml");
         let expected_journal = fs::read(&journal).unwrap();
         let clone = temp.path().join("cloned-esp.img");
         fs::copy(&disk_image, &clone).unwrap();
@@ -2676,6 +2729,7 @@ fn fat_identity_survives_device_renumbering_and_v2_conversion() {
                 .recover_enrollment_for(&binary, action, &mut NoObserver)
                 .is_err()
         );
+        drop(wrong);
         let recovery_identity = EspIdentity {
             filesystem_uuid: identity.filesystem_uuid.to_ascii_lowercase(),
             partition_uuid: None,
@@ -2802,7 +2856,11 @@ fn restoring_an_enrolled_menu_checks_its_live_recovery_bundle_and_default() {
         matches!(lock.recover_enrollment(RecoveryAction::RestorePrevious, &mut NoObserver),
         Err(PublishError::Configuration(reason)) if reason.contains("restored default"))
     );
-    assert!(test.esp.join(".limine-bootsmith.enrollment").is_file());
+    assert!(
+        test.esp
+            .join("EFI/Bootsmith/.state/root/pending.toml")
+            .is_file()
+    );
     fs::write(addon, b"replacement add-on").unwrap();
     let report = lock
         .recover_enrollment(RecoveryAction::RestorePrevious, &mut NoObserver)
@@ -2824,7 +2882,10 @@ fn post_commit_cleanup_failure_keeps_the_publication_and_rollback() {
         let resolver = disk(&test.esp, scope.targets());
         let mut retention = RetentionPolicy::new(1, 1);
         let key = format!("removals-{}", machine());
-        let queue = test.esp.join(".limine-bootsmith-state").join(&key);
+        let queue = test
+            .esp
+            .join("EFI/Bootsmith/.state/root/machines")
+            .join(&key);
         if fail_queue {
             lock.write_state(&key, Some(b"linux-old\n")).unwrap();
         } else {
@@ -2969,7 +3030,7 @@ fn downstream_generator_identity_survives_manifests_and_menu_updates() {
         .find_map(|entry| EntryMetadata::read(entry).unwrap().kernel)
         .unwrap();
     assert_eq!(generated.generator(), Some("vendor-initrd"));
-    assert_eq!(generated.legacy_tag(), "linux.vendor-initrd");
+    assert_eq!(generated.menu_id(), "linux.vendor-initrd");
 }
 
 #[test]
@@ -3071,7 +3132,11 @@ fn edited_enrollment_recovers_an_interrupted_refresh_without_archiving_mismatche
         valid.to_string()
     );
     assert_eq!(
-        fs::read_to_string(test.esp.join("limine.conf.before-repair")).unwrap(),
+        fs::read_to_string(
+            test.esp
+                .join("EFI/Bootsmith/.state/root/before-repair.conf")
+        )
+        .unwrap(),
         edited
     );
     let replacement = lock.resolve_asset_collision(asset.clone()).unwrap();
@@ -3173,6 +3238,7 @@ fn fresh_menu_replaces_an_unreadable_config_only_after_all_kernels_build() {
             &mut [runner],
             &mut NoObserver,
             PreparedHook {
+                reserved: &[],
                 menu: &empty,
                 baseline: ObservedConfig {
                     bytes: Some(raw),
@@ -3196,14 +3262,23 @@ fn fresh_menu_replaces_an_unreadable_config_only_after_all_kernels_build() {
     };
     assert!(build(&mut failed).is_err());
     assert_eq!(fs::read(&test.config).unwrap(), raw);
-    assert!(!test.esp.join("limine.conf.before-repair").exists());
+    assert!(
+        !test
+            .esp
+            .join("EFI/Bootsmith/.state/root/before-repair.conf")
+            .exists()
+    );
 
     let result = build(&mut FakeBuilder::default()).unwrap();
     assert!(result.publication.config_changed);
     assert!(result.summary.implicit_default_changed.is_empty());
     assert_digests(&test.esp, &lock.read().unwrap());
     assert_eq!(
-        fs::read(test.esp.join("limine.conf.before-repair")).unwrap(),
+        fs::read(
+            test.esp
+                .join("EFI/Bootsmith/.state/root/before-repair.conf")
+        )
+        .unwrap(),
         raw
     );
     assert!(
@@ -3361,4 +3436,236 @@ fn only_deletion_denials_are_advisory_after_publication() {
     ));
     lock.prune(context, &policy, false, &mut NoObserver)
         .unwrap();
+}
+
+#[test]
+fn separate_installations_share_a_volume_lock_but_never_claim_each_others_files() {
+    let test = TestEsp::new();
+    let source = test.modules.join("kernel");
+    fs::write(&source, b"identical kernel").unwrap();
+    let publish = |directory: &str| {
+        let dir = test.esp.join(directory);
+        fs::create_dir_all(&dir).unwrap();
+        let config = dir.join("limine.conf");
+        fs::write(&config, "# initial\n").unwrap();
+        let lock = LockedConfig::acquire(&test.esp, &config).unwrap();
+        let artifact = lock
+            .resolve_asset_collision(
+                StagedArtifact::from_file(&source, machine(), &key(), AssetKind::Kernel).unwrap(),
+            )
+            .unwrap();
+        let path = test.esp.join(artifact.relative_path());
+        let next = document(&format!(
+            "/Linux\nprotocol: linux\npath: {}\n",
+            artifact.uri().unwrap()
+        ));
+        lock.publish(&lock.read().unwrap(), &next, &[artifact], &mut NoObserver)
+            .unwrap();
+        let state = layout::state(&test.esp, &dir);
+        assert!(state.join(layout::INVENTORY).is_file());
+        assert!(state.join(layout::BACKUPS).is_dir());
+        lock.write_state("cmdline", Some(directory.as_bytes()))
+            .unwrap();
+        assert!(
+            fs::File::open(test.esp.join(layout::STATE).join("lock"))
+                .unwrap()
+                .try_lock()
+                .is_err()
+        );
+        (state, path)
+    };
+    let (a, first) = publish("EFI/limine");
+    let (b, second) = publish("EFI/other");
+    assert_ne!(a, b);
+    assert_ne!(first, second);
+    assert_eq!(fs::read(&first).unwrap(), fs::read(second).unwrap());
+    assert_eq!(fs::read(a.join("machines/cmdline")).unwrap(), b"EFI/limine");
+    fs::copy(a.join(layout::INVENTORY), b.join(layout::INVENTORY)).unwrap();
+    let scope = ValidationScope::Single(UEFI);
+    let resolver = disk(&test.esp, scope.targets());
+    let context = DeploymentContext {
+        scope: &scope,
+        resolver: &resolver,
+    };
+    assert!(matches!(
+        preview_prune(
+            &test.esp,
+            &test.esp.join("EFI/other/limine.conf"),
+            context,
+            &RetentionPolicy::default()
+        ),
+        Err(PublishError::RecoveryIdentity)
+    ));
+    assert!(first.exists());
+}
+
+#[test]
+fn unindexed_pinned_backup_blocks_asset_cleanup() {
+    let test = TestEsp::new();
+    let lock = test.lock();
+    let (asset, old) = asset_and_config(&test, b"pinned kernel");
+    let path = test.esp.join(asset.relative_path());
+    let initial = lock.read().unwrap();
+    lock.publish(&initial, &old, &[asset], &mut NoObserver)
+        .unwrap();
+    let report = lock.publish(&old, &initial, &[], &mut NoObserver).unwrap();
+    let backup = report.rollback_config.unwrap();
+    let pinned = backup.parent().unwrap();
+    fs::remove_file(pinned.parent().unwrap().join(".order.toml")).unwrap();
+    let scope = ValidationScope::Single(UEFI);
+    let resolver = disk(&test.esp, scope.targets());
+    let context = DeploymentContext {
+        scope: &scope,
+        resolver: &resolver,
+    };
+    let mut policy = RetentionPolicy::new(1, 0);
+    policy.complete_inventory = true;
+    policy.pinned_backups.push(pinned.to_owned());
+    for preview in [true, false] {
+        let report = lock
+            .prune(context, &policy, preview, &mut NoObserver)
+            .unwrap();
+        assert!(report.assets.removed.is_empty());
+        assert!(report.blockers.iter().any(|b| b.contains("pinned backup")));
+        assert!(path.is_file() && backup.is_file());
+    }
+}
+
+#[test]
+fn configured_source_recovery_follows_divergence_and_resharing() {
+    let test = TestEsp::new();
+    let lock = test.lock();
+    let a = test.modules.join("a");
+    let b = test.modules.join("b");
+    fs::write(&b, b"shared").unwrap();
+    let stage = |path: &Path| {
+        lock.resolve_asset_collision(
+            StagedArtifact::configured(path, path, ConfiguredAssetRole::Kernel, None).unwrap(),
+        )
+        .unwrap()
+    };
+    for contents in ["shared", "changed", "shared"] {
+        fs::write(&a, contents).unwrap();
+        let first = stage(&b);
+        let second = stage(&a);
+        let candidate = document(&format!(
+            "/B\nprotocol: linux\npath: {}\n/A\nprotocol: linux\npath: {}\n",
+            first.uri().unwrap(),
+            second.uri().unwrap()
+        ));
+        lock.publish(
+            &lock.read().unwrap(),
+            &candidate,
+            &[first, second],
+            &mut NoObserver,
+        )
+        .unwrap();
+        fs::remove_file(&a).unwrap();
+        let recovered = deployed_configured_asset(
+            &test.esp,
+            &test.config,
+            None,
+            &ValidationScope::Single(UEFI),
+            &a,
+            ConfiguredAssetRole::Kernel,
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(
+            recovered.as_ref().digest(),
+            Some(hash_bytes(contents.as_bytes()))
+        );
+    }
+}
+
+#[test]
+fn hook_reserves_early_initrds_against_disk_and_staged_settings_files() {
+    use limine_bootsmith::manifest::ProducedInitrd;
+    for prepared in [false, true] {
+        let test = TestEsp::new();
+        test.install("6.1", "linux");
+        let inventory = KernelInventory::discover(&test.modules).unwrap();
+        let lock = test.lock();
+        let scope = ValidationScope::Single(UEFI);
+        let resolver = disk(&test.esp, scope.targets());
+        // Both contents have the BLAKE2b-512 prefix db0202df.
+        let settings = test.modules.join("settings.img");
+        let early = test.modules.join("early.img");
+        fs::write(&settings, "29544").unwrap();
+        fs::write(&early, "101170").unwrap();
+        let asset = lock
+            .resolve_asset_collision(
+                StagedArtifact::configured(&settings, &settings, ConfiguredAssetRole::Initrd, None)
+                    .unwrap(),
+            )
+            .unwrap();
+        let short = test.esp.join(asset.relative_path());
+        let mut options = HookOptions::new(group());
+        options.configured_early_initrds.push((
+            early.clone(),
+            ProducedInitrd::Configured {
+                path: early.clone(),
+                origin: early,
+            },
+        ));
+        let retention = RetentionPolicy::new(1, 1);
+        let store = test._temp.path().join("producer");
+        let request = HookRequest {
+            inventory: &inventory,
+            targets: HookTargets {
+                request: RebuildRequest::All,
+                unavailable: BTreeSet::new(),
+            },
+            options: &options,
+            deployment: ManifestPublication {
+                context: DeploymentContext {
+                    scope: &scope,
+                    resolver: &resolver,
+                },
+                mode: PublicationMode::Plain,
+                minimum_free_bytes: 0,
+            },
+            retention: &retention,
+            producer_directory: &store,
+        };
+        let mut builder = FakeBuilder::default();
+        if prepared {
+            let menu = lock.read().unwrap();
+            let text = menu.to_string();
+            run_hook_with_config(
+                &lock,
+                request,
+                &mut [&mut builder],
+                &mut NoObserver,
+                PreparedHook {
+                    reserved: std::slice::from_ref(&asset),
+                    menu: &menu,
+                    baseline: ObservedConfig {
+                        bytes: Some(text.as_bytes()),
+                        save_original: false,
+                        retain_previous: true,
+                    },
+                    fresh: false,
+                },
+                |menu, _| {
+                    Ok(HookCandidate {
+                        menu: menu.clone(),
+                        assets: vec![asset.clone()],
+                        warnings: vec![],
+                    })
+                },
+            )
+            .unwrap();
+        } else {
+            fs::create_dir_all(short.parent().unwrap()).unwrap();
+            fs::copy(settings, &short).unwrap();
+            run_hook(&lock, request, &mut builder, &mut NoObserver).unwrap();
+        }
+        let menu = lock.read().unwrap();
+        assert_digests(&test.esp, &menu);
+        assert!(
+            menu.to_string().contains("-db0202df") && !menu.to_string().contains("-db0202df.img")
+        );
+        assert_eq!(fs::read(short).unwrap(), b"29544");
+    }
 }

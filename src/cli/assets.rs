@@ -121,6 +121,7 @@ pub(super) fn required_reference(
 
 #[derive(Clone, Copy)]
 pub(super) struct AssetLocation<'a> {
+    pub day: limine_bootsmith::deployment::layout::Day,
     pub boot: &'a Path,
     pub config: &'a Path,
     pub enrolled_binary: Option<&'a Path>,
@@ -198,7 +199,9 @@ impl<'a> BootFiles<'a> {
                         Ok(uri)
                     }
                     HostFile::Source(file) => {
-                        let artifact = self.location.stage(&file, &origin, role, None)?;
+                        let artifact =
+                            self.location
+                                .stage(&file, &origin, role, None, &self.artifacts)?;
                         if role == ConfiguredAssetRole::Efi {
                             self.validate_efi(&file, Compression::None, targets)?;
                         }
@@ -338,11 +341,12 @@ impl AssetLocation<'_> {
         origin: &Path,
         role: ConfiguredAssetRole,
         format: Option<&str>,
+        batch: &[StagedArtifact],
     ) -> Outcome<StagedArtifact> {
         let artifact = StagedArtifact::configured(path, origin, role, format)?;
         Ok(match self.lock {
-            Some(lock) => lock.resolve_asset_collision(artifact)?,
-            None => artifact.preview_destination(self.boot)?,
+            Some(lock) => lock.resolve_in_batch(artifact, batch)?,
+            None => artifact.preview_destination(self.day, self.boot, self.config, batch)?,
         })
     }
 }

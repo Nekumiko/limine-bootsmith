@@ -23,7 +23,7 @@ pub(super) struct Cli {
     /// Override the config path for an automatic update.
     #[arg(long, global = true)]
     pub boot_config: Option<PathBuf>,
-    /// Override the initramfs generator for an automatic update.
+    /// Use only this initramfs generator, overriding global and per-kernel selections.
     #[arg(long, global = true)]
     pub generator: Option<String>,
     /// Limit concurrent initramfs build jobs.
@@ -132,16 +132,28 @@ pub(super) enum Operation {
         #[arg(long)]
         dry_run: bool,
     },
-    /// Back up the current menu to limine.conf.before-repair, replacing any previous backup there, then publish a fresh menu.
+    /// Save the current menu as before-repair.conf in Bootsmith state and publish a fresh menu.
     Reset {
         #[arg(long, hide = true, conflicts_with = "dry_run")]
         apply: bool,
+        /// After publication, prune unpinned history and obsolete builds. Assumes the configured menu and volume inventory is complete.
+        #[arg(long)]
+        prune: bool,
         /// Preview the reset without building or writing.
         #[arg(long)]
         dry_run: bool,
     },
+    /// Show managed boot artifact sizes and references without writing.
+    Storage {
+        /// List each file and its consuming menus.
+        #[arg(long)]
+        details: bool,
+    },
     /// Remove expired backups and unused managed artifacts.
     Cleanup {
+        /// Prune all unpinned history and obsolete builds. Assumes the configured menu and volume inventory is complete.
+        #[arg(long)]
+        all: bool,
         /// Show what would be removed without writing.
         #[arg(long)]
         dry_run: bool,
@@ -523,8 +535,16 @@ pub(super) enum HookPhase {
 }
 
 impl Operation {
+    pub fn prune_all(&self) -> bool {
+        matches!(
+            self,
+            Self::Reset { prune: true, .. } | Self::Cleanup { all: true, .. }
+        )
+    }
+
     pub fn dry_run(&self) -> bool {
         match self {
+            Self::Storage { .. } => true,
             Self::Add(args) => args.options.dry_run,
             Self::Edit(args) => args.options.dry_run,
             Self::Remove { options, .. } | Self::Deploy { options, .. } => options.dry_run,
@@ -580,7 +600,7 @@ impl Cli {
                 c.config.is_none()
                     && (self.boot_target.is_empty() || (c.target.is_empty() && !c.syntax_only))
             }
-            Hook { .. } | Refresh(_) | Cleanup { .. } => true,
+            Hook { .. } | Refresh(_) | Cleanup { .. } | Storage { .. } => true,
             _ => builds,
         };
         if !supported {

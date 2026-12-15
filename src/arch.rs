@@ -29,7 +29,7 @@ use crate::managed::{
 };
 use crate::manifest::{
     ManifestError, ManifestPublication, ProducedBoot, ProducedEntry, ProducedInitrd, ProducerStore,
-    plan_manifests_for_update, plan_manifests_with_installed,
+    plan_manifests_for_update,
 };
 pub use crate::mkinitcpio::{
     BuildOutput, BuildRequest, BuildRunner, EmbeddedCommandLine, KernelOutput, Mkinitcpio,
@@ -77,7 +77,7 @@ impl Pkgbase {
         } else {
             text.to_owned()
         };
-        tag.parse().expect("validated legacy kernel identifier")
+        tag.parse().expect("validated kernel identifier")
     }
 }
 
@@ -435,7 +435,6 @@ pub struct HookOptions {
     pub require_command_line: bool,
     pub additional_entries: Vec<AdditionalEntries>,
     pub track_generator: bool,
-    pub legacy_generator: Option<String>,
 }
 
 impl HookOptions {
@@ -455,13 +454,23 @@ impl HookOptions {
             require_command_line: false,
             additional_entries: Vec::new(),
             track_generator: false,
-            legacy_generator: None,
         }
     }
     pub fn variants(&self, base: &Pkgbase) -> impl Iterator<Item = BootVariant> {
         [BootVariant::Normal]
             .into_iter()
             .chain(self.fallback.enabled(base).then_some(BootVariant::Fallback))
+    }
+
+    /// All selected adapters, in global order followed by per-kernel additions.
+    pub fn generator_names(&self) -> impl Iterator<Item = &str> {
+        let mut seen = BTreeSet::new();
+        self.menu_update
+            .generator_order
+            .iter()
+            .chain(self.menu_update.kernel_generator_order.values().flatten())
+            .map(String::as_str)
+            .filter(move |name| seen.insert(*name))
     }
 
     pub fn generator_order(&self, base: &Pkgbase) -> &[String] {
@@ -564,6 +573,7 @@ pub struct AdditionalEntries {
 pub struct KernelFailure {
     /// A managed entry with the same identity exists before and after publication.
     pub retained_entry: bool,
+    pub generator: &'static str,
     pub pkgbase: Pkgbase,
     pub version: String,
     pub error: HookError,
@@ -674,6 +684,8 @@ pub fn run_hook_generators(
 }
 
 pub struct PreparedHook<'a> {
+    /// Files already staged for settings entries in this menu.
+    pub reserved: &'a [StagedArtifact],
     pub menu: &'a Document,
     pub baseline: ObservedConfig<'a>,
     pub fresh: bool,
@@ -754,8 +766,7 @@ fn run_hook_impl(
         generator_names(runners, options)?
     };
     let snapshot = matches!(targets.request, RebuildRequest::Snapshot);
-    let track_generator =
-        options.track_generator || names.len() > 1 || options.legacy_generator.is_some();
+    let track_generator = options.track_generator || names.len() > 1;
     let mut menu_policy = options.menu_update.clone();
     if track_generator && menu_policy.generator_order.is_empty() {
         menu_policy.generator_order = names.iter().map(|name| (*name).to_owned()).collect();
@@ -851,14 +862,18 @@ fn run_hook_impl(
                 .flatten()
                 .all(|key| {
                     key.generator()
-                        .or(options.legacy_generator.as_deref())
                         .is_none_or(|generator| names.contains(&generator))
                 })
         });
     }
     for base in order.keys().filter(|_| track_generator) {
         for key in previous.get(&base.kernel_id()).into_iter().flatten() {
-            bind_old_generator(key, options.legacy_generator.as_deref())?;
+            if key.generator().is_none() {
+                return Err(io::Error::other(format!(
+                    "managed entry for {} lacks generator metadata. Review the menu before running reset",
+                    key.kernel()
+                )).into());
+            }
         }
     }
     let mut build_options;
@@ -881,17 +896,16 @@ fn run_hook_impl(
     let mut manifests = Vec::new();
 
     let mut ready = BTreeMap::<&Pkgbase, Vec<(KernelKey, ProducedEntry)>>::new();
-    let mut pending_storage = BTreeMap::<&Pkgbase, u64>::new();
+    let mut pending_copies = 0u64;
     let mut staged = Vec::new();
-    let mut failed = BTreeSet::new();
+
     let cpu = context.scope.targets().first().map(|target| target.cpu());
     for (runner, generator) in runners.iter_mut().zip(&names) {
         let mut builds = Vec::new();
         for &kernel in &selected {
-            if failed.contains(&kernel.base)
-                || !order
-                    .get(&kernel.base)
-                    .is_some_and(|names| names.contains(generator))
+            if !order
+                .get(&kernel.base)
+                .is_some_and(|names| names.contains(generator))
             {
                 continue;
             }
@@ -903,9 +917,9 @@ fn run_hook_impl(
             match result {
                 Ok(build) => builds.push((kernel, build)),
                 Err(error) => {
-                    failed.insert(kernel.base.clone());
                     failures.push(KernelFailure {
                         retained_entry: false,
+                        generator,
                         pkgbase: kernel.base.clone(),
                         version: kernel.version.clone(),
                         error,
@@ -917,10 +931,6 @@ fn run_hook_impl(
             .iter()
             .flat_map(|(_, build)| build.jobs(cpu))
             .collect();
-        let pending_copies = pending_storage
-            .values()
-            .copied()
-            .fold(0, u64::saturating_add);
         let mut results = run_jobs_with_pending_storage(
             &jobs,
             *runner,
@@ -930,27 +940,24 @@ fn run_hook_impl(
         )
         .into_iter();
         for (kernel, build) in &builds {
-            let keys = previous.get(&build.kernel.id);
             let result = build.collect(
                 &BuildCollection {
                     context,
                     options,
                     track_generator,
                     show_generator: order[&kernel.base].len() > 1,
-                    previous: keys,
                 },
                 results.by_ref().take(build.variants.len()),
             );
             match result {
                 Ok((entries, storage)) => {
                     ready.entry(&kernel.base).or_default().extend(entries);
-                    let copies = pending_storage.entry(&kernel.base).or_default();
-                    *copies = copies.saturating_add(storage);
+                    pending_copies = pending_copies.saturating_add(storage);
                 }
                 Err(error) => {
-                    failed.insert(kernel.base.clone());
                     failures.push(KernelFailure {
                         retained_entry: false,
+                        generator,
                         pkgbase: kernel.base.clone(),
                         version: kernel.version.clone(),
                         error,
@@ -958,20 +965,16 @@ fn run_hook_impl(
                 }
             }
         }
-        pending_storage.retain(|base, _| !failed.contains(*base));
+
         staged.extend(builds);
     }
-    let built = ready
-        .iter()
-        .filter(|(base, _)| !failed.contains(**base))
-        .map(|(_, entries)| entries.len())
-        .sum();
+    let built = ready.values().map(Vec::len).sum();
     if (fresh || installing)
         && let Some(failure) = failures.first()
     {
         return Err(io::Error::other(format!(
-            "could not build a complete boot menu: {} ({}): {}",
-            failure.pkgbase, failure.version, failure.error
+            "could not build a complete boot menu: {} ({}, {}): {}",
+            failure.pkgbase, failure.version, failure.generator, failure.error
         ))
         .into());
     }
@@ -979,18 +982,18 @@ fn run_hook_impl(
     let mut rebuilt_keys = BTreeSet::new();
     let mut replace_snapshot_default = false;
     for (base, entries) in ready {
-        if failed.contains(base) {
-            continue;
-        }
         let (keys, entries): (BTreeSet<_>, Vec<_>) = entries.into_iter().unzip();
         let id = base.kernel_id();
         let mut removals = BTreeSet::new();
         if track_generator {
             if targets.unavailable.is_empty() {
+                // Retire disabled entries only after the full selection succeeds.
+                let complete = !failures.iter().any(|failure| &failure.pkgbase == base);
                 for old in previous.get(&id).into_iter().flatten() {
-                    let old = bind_old_generator(old, options.legacy_generator.as_deref())?;
-                    if !keys.contains(&old) {
-                        removals.insert(old);
+                    if !keys.contains(old)
+                        && (complete || keys.iter().any(|key| key.generator() == old.generator()))
+                    {
+                        removals.insert(old.clone());
                     }
                 }
             }
@@ -998,7 +1001,7 @@ fn run_hook_impl(
             removals.insert(KernelKey::new(id, BootVariant::Fallback));
         }
         if snapshot {
-            snapshot_removed.extend(removals.iter().map(KernelKey::legacy_tag));
+            snapshot_removed.extend(removals.iter().map(KernelKey::menu_id));
         }
         if snapshot || fresh {
             rebuilt_keys.extend(keys);
@@ -1014,8 +1017,8 @@ fn run_hook_impl(
     if snapshot {
         if let Some(failure) = failures.first() {
             return Err(io::Error::other(format!(
-                "{} ({}): {}",
-                failure.pkgbase, failure.version, failure.error
+                "{} ({}, {}): {}",
+                failure.pkgbase, failure.version, failure.generator, failure.error
             ))
             .into());
         }
@@ -1026,7 +1029,7 @@ fn run_hook_impl(
             .cloned()
             .collect::<BTreeSet<_>>();
         if !absent.is_empty() {
-            snapshot_removed.extend(absent.iter().map(KernelKey::legacy_tag));
+            snapshot_removed.extend(absent.iter().map(KernelKey::menu_id));
             manifests.push(store.persist(
                 &options.group,
                 &[],
@@ -1041,7 +1044,7 @@ fn run_hook_impl(
                     group.is_some_and(|group| group.machine_id == Some(machine))
                         && EntryMetadata::read(entry)?
                             .kernel
-                            .is_some_and(|key| snapshot_removed.contains(&key.legacy_tag()))
+                            .is_some_and(|key| snapshot_removed.contains(&key.menu_id()))
                 }
                 DefaultEntry::Unresolved { .. } => true,
                 _ => false,
@@ -1074,24 +1077,15 @@ fn run_hook_impl(
             manifests.push(store.persist(&batch.group, &batch.entries, &batch.removals)?);
         }
     }
-    let mut plan = if prepared.is_some() {
-        plan_manifests_for_update(
-            lock,
-            &current,
-            context.scope,
-            &manifests,
-            &menu_policy,
-            &installed,
-        )?
-    } else {
-        plan_manifests_with_installed(
-            &current,
-            context.scope,
-            &manifests,
-            &menu_policy,
-            &installed,
-        )?
-    };
+    let mut plan = plan_manifests_for_update(
+        lock,
+        &current,
+        context.scope,
+        &manifests,
+        &menu_policy,
+        &installed,
+        prepared.as_ref().map_or(&[], |hook| hook.reserved),
+    )?;
     let mut summary = plan.summary().clone();
     if fresh {
         summary.implicit_default_changed.clear();
@@ -1171,9 +1165,10 @@ fn run_hook_impl(
             let old = managed_keys(&before, machine)?;
             let new = managed_keys(&after, machine)?;
             for failure in &mut failures {
-                failure.retained_entry |= old
-                    .intersection(&new)
-                    .any(|key| key.kernel() == &failure.pkgbase.kernel_id());
+                failure.retained_entry |= old.intersection(&new).any(|key| {
+                    key.kernel() == &failure.pkgbase.kernel_id()
+                        && (!track_generator || key.generator() == Some(failure.generator))
+                });
             }
         }
     }
@@ -1194,8 +1189,9 @@ fn run_hook_impl(
             Err(error) => cleanup_failures.push(HookCleanupFailure::RemovalQueue(error)),
         }
     }
+    drop(store);
     if !snapshot && let Err(error) = published.prune_in_place(context, retention, observer) {
-        if matches!(error, PublishError::DeferredDeletion { .. }) {
+        if !retention.is_full_cleanup() && matches!(error, PublishError::DeferredDeletion { .. }) {
             warnings.push(error.to_string());
         } else {
             cleanup_failures.push(HookCleanupFailure::Retention(error));
@@ -1391,7 +1387,6 @@ fn generator_names(
 ) -> Result<Vec<&'static str>, HookError> {
     let identity_required = runners.len() > 1
         || options.track_generator
-        || options.legacy_generator.is_some()
         || !options.menu_update.generator_order.is_empty()
         || !options.menu_update.kernel_generator_order.is_empty();
     let names = runners
@@ -1427,9 +1422,6 @@ fn generator_names(
                 .into());
             }
         }
-    }
-    if let Some(name) = options.legacy_generator.as_deref() {
-        KernelKey::validate_generator(name)?;
     }
     for rules in options.kernel_rules.values() {
         rules.validate()?;
@@ -1479,23 +1471,6 @@ struct BuildCollection<'a> {
     options: &'a HookOptions,
     track_generator: bool,
     show_generator: bool,
-    previous: Option<&'a BTreeSet<KernelKey>>,
-}
-
-fn bind_old_generator(
-    key: &KernelKey,
-    legacy_generator: Option<&str>,
-) -> Result<KernelKey, HookError> {
-    if key.generator().is_some() {
-        return Ok(key.clone());
-    }
-    let generator = legacy_generator.ok_or_else(|| {
-        io::Error::other(format!(
-            "set hook.legacy_generator to identify the original generator for {}",
-            key.kernel()
-        ))
-    })?;
-    Ok(key.clone().with_generator(generator, true)?)
 }
 
 impl PreparedKernel {
@@ -1565,12 +1540,6 @@ impl PreparedKernel {
         let mut entries = Vec::new();
         let scope = collection.context.scope;
         let policy = collection.context.resolver.uki_policy();
-        let old_keys = collection
-            .previous
-            .into_iter()
-            .flatten()
-            .map(|key| bind_old_generator(key, collection.options.legacy_generator.as_deref()))
-            .collect::<Result<Vec<_>, _>>()?;
         for (planned, result) in self.variants.iter().zip(results) {
             let build = result.map_err(|error| HookError::Build {
                 variant: planned.variant,
@@ -1591,7 +1560,13 @@ impl PreparedKernel {
                                 .iter()
                                 .find(|(source, _)| source == &path)
                                 .map(|(_, input)| input.clone())
-                                .unwrap_or_else(|| path.into())
+                                .unwrap_or_else(|| {
+                                    if path == planned.destination {
+                                        path.into()
+                                    } else {
+                                        ProducedInitrd::Early(path)
+                                    }
+                                })
                         })
                         .collect(),
                     command_line: build.command_line,
@@ -1631,14 +1606,18 @@ impl PreparedKernel {
             let title = EntryTitle::new(&title).map_err(|_| ValueError::InvalidLiteral)?;
             let mut key = KernelKey::new(build.kernel.id, variant);
             if collection.track_generator {
-                let keep_id = old_keys.iter().any(|old| {
-                    old.variant() == variant
-                        && old.generator() == Some(generator)
-                        && old.preserves_legacy_id()
-                });
-                key = key.with_generator(generator, keep_id)?;
+                key = key.with_generator(generator)?;
             }
-            let entry = ProducedEntry::new(key.clone(), title, scope.targets(), boot);
+            let mut description = format!("Linux {}", self.kernel.version);
+            if !collection.show_generator && build.generator.is_some() {
+                description.push_str(" · ");
+                description.push_str(generator_label);
+            }
+            if matches!(planned.output, KernelOutput::Uki(_)) {
+                description.push_str(" · UKI");
+            }
+            let entry = ProducedEntry::new(key.clone(), title, scope.targets(), boot)
+                .with_description(description);
             entries.push((
                 key,
                 if self.grouped_titles {

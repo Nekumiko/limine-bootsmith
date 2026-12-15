@@ -22,7 +22,7 @@ use super::{
 
 const BEGIN: &str = "# Begin Bootsmith settings entries";
 const END: &str = "# End Bootsmith settings entries";
-const DECLARATION: &str = "bootsmith-declaration: ";
+const DECLARATION: &str = "bootsmith-settings ";
 
 #[derive(Default, Deserialize)]
 #[serde(transparent)]
@@ -148,7 +148,7 @@ impl Entries {
             let anchor = batch.insert(EntryPlacement::LastRoot, spec.title(), false)?;
             batch.set_spec(anchor, &spec)?;
             batch.set_applicability(anchor, &targets.into_iter().collect())?;
-            batch.add_comment(anchor, &format!("{DECLARATION}{id}"))?;
+            batch.add_annotation(anchor, &format!("{DECLARATION}{id}"))?;
         }
         Ok(batch
             .finish(&DefaultPolicy::AllowChange)?
@@ -372,10 +372,12 @@ pub(super) fn replace_with_default(
 }
 
 fn declaration_id(entry: EntryRef<'_>) -> Option<&str> {
-    entry
-        .options()
-        .filter(|option| option.key().eq_ignore_ascii_case("comment"))
-        .find_map(|option| option.text().ok()?.strip_prefix(DECLARATION))
+    let mut ids = entry.annotations().filter_map(|annotation| {
+        let name = annotation.value.strip_prefix(DECLARATION)?;
+        (annotation.origin.literal.is_some() && valid_name(name)).then_some(name)
+    });
+    let id = ids.next()?;
+    ids.next().is_none().then_some(id)
 }
 
 pub(super) fn require_manual<'a>(
@@ -498,7 +500,7 @@ mod tests {
             "default_entry: 2\n",
             "# Begin Bootsmith settings entries\n",
             "/Declared\nprotocol: linux\npath: boot():/configured\n",
-            "comment: bootsmith-declaration: declared\n",
+            "#@bootsmith-settings declared\n",
             "# End Bootsmith settings entries\n",
             "/Manual\nprotocol: linux\npath: boot():/manual\n",
         ))

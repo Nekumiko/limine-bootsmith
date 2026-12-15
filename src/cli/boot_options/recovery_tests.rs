@@ -224,8 +224,8 @@ fn signed_refresh_publishes_one_recovery_entry_by_package_reference() {
         ]
     };
     let original = format!(
-        "default_entry: CachyOS/CachyOS kernel\n/+CachyOS\ncomment: machine-id={}\n\
-        //CachyOS kernel\ncomment: kernel-id=linux-cachyos\nprotocol: linux\npath: boot():/vmlinuz#{}\n",
+        "default_entry: CachyOS/CachyOS kernel\n/+CachyOS\n#@bootsmith group {}\n\
+        //CachyOS kernel\n#@bootsmith entry linux-cachyos\nprotocol: linux\npath: boot():/vmlinuz#{}\n",
         fixture.group.machine(),
         hash_bytes(b"linux"),
     );
@@ -312,7 +312,10 @@ fn signed_refresh_publishes_one_recovery_entry_by_package_reference() {
     )));
     assert!(text.contains(":/vendor.efi#"));
     assert!(!text.contains(":/renamed.efi"));
-    assert_eq!(text.matches("kernel-id=cachyos-recovery").count(), 1);
+    assert_eq!(
+        text.matches("#@bootsmith entry cachyos-recovery").count(),
+        1
+    );
     assert!(text.find("//CachyOS kernel").unwrap() < text.find("//CachyOS Recovery").unwrap());
     let view = published.semantic(fixture.scope.targets()[0]).unwrap();
     assert!(
@@ -368,8 +371,8 @@ fn missing_installer_components_remove_managed_recovery_without_using_a_staged_b
     fs::write(fixture.boot.join(RECOVERY), &image).unwrap();
     fs::write(fixture.boot.join(ADDON), &addon).unwrap();
     let current = Document::parse(&format!(
-        "/+CachyOS\ncomment: machine-id={}\n\
-        //CachyOS Recovery\ncomment: kernel-id=cachyos-recovery\nprotocol: efi\npath: guid({INSTALLER_ESP}):/{RECOVERY}#{}\n",
+        "/+CachyOS\n#@bootsmith group {}\n\
+        //CachyOS Recovery\n#@bootsmith entry cachyos-recovery\nprotocol: efi\npath: guid({INSTALLER_ESP}):/{RECOVERY}#{}\n",
         fixture.group.machine(), hash_bytes(&image),
     )).unwrap();
     for (missing, present, bytes) in [(RECOVERY, ADDON, &addon), (ADDON, RECOVERY, &image)] {
@@ -435,10 +438,10 @@ fn recovery_refresh_uses_its_managed_identity() {
     .unwrap();
     let other = discovered_os_group(&fixture.group).unwrap();
     let current = Document::parse(&format!(
-        "/+CachyOS\ncomment: machine-id={}\n\
+        "/+CachyOS\n#@bootsmith group {}\n\
         //CachyOS Recovery\nprotocol: efi\npath: boot():/manual.efi\n\
-        /+Other operating systems\ncomment: machine-id={}\n\
-        //Prior import\ncomment: kernel-id=firmware-0123456789abcdef0123456789abcdef\n\
+        /+Other operating systems\n#@bootsmith group {}\n\
+        //Prior import\n#@bootsmith entry firmware-0123456789abcdef0123456789abcdef\n\
         protocol: efi\npath: guid({INSTALLER_ESP}):/{RECOVERY}#{}\n",
         fixture.group.machine(),
         other.machine(),
@@ -454,8 +457,13 @@ fn recovery_refresh_uses_its_managed_identity() {
     );
     let planned = candidate(&current, &fixture, &hook).unwrap().to_string();
     assert!(planned.contains("//CachyOS Recovery\nprotocol: efi\npath: boot():/manual.efi\n"));
-    assert!(planned.contains("kernel-id=firmware-0123456789abcdef0123456789abcdef"));
-    assert_eq!(planned.matches("kernel-id=cachyos-recovery").count(), 1);
+    assert!(planned.contains("#@bootsmith entry firmware-0123456789abcdef0123456789abcdef"));
+    assert_eq!(
+        planned
+            .matches("#@bootsmith entry cachyos-recovery")
+            .count(),
+        1
+    );
 }
 
 #[test]
@@ -490,7 +498,7 @@ fn existing_manual_chainload_of_package_image_suppresses_automatic_entry() {
     fixture.discover(&current, &mut hook, fixture.inputs(Vec::new()));
     let planned = candidate(&current, &fixture, &hook).unwrap().to_string();
     assert!(planned.contains(&different_esp));
-    assert!(planned.contains("kernel-id=cachyos-recovery"));
+    assert!(planned.contains("#@bootsmith entry cachyos-recovery"));
 }
 
 #[test]

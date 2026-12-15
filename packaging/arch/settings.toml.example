@@ -3,12 +3,10 @@
 # discover_recovery = false
 
 # [hook]
+# By default, build with every supported executable on PATH in this order:
+# mkinitcpio, booster, dracut. Use one name or an ordered list to override.
 # generator = "mkinitcpio"
-
-# Set generator to "booster" or "dracut" to use one of those builders. You
-# can omit it when exactly one supported generator is on PATH. To build with
-# multiple generators, remove generator above and use the ordered list below.
-# generators = ["mkinitcpio", "booster"]
+# generator = ["dracut", "booster"]
 
 # Bootsmith reads /etc/kernel/cmdline by default. Override it here if this
 # installation needs a different command line. Replace the root UUID.
@@ -19,9 +17,8 @@
 # order. Bootsmith puts them before any initrd= images and the generated initramfs.
 # early_initrds = ["boot():/intel-ucode.img"]
 
-# Build fallback images for these package bases. For every kernel, use
-# fallback = true instead of fallback_kernels.
-# fallback_kernels = ["linux-lts"]
+# Build fallback images for these package bases, true for all, false for none.
+# fallback = ["linux-lts"]
 
 # Set the directory title for this machine's kernels. It defaults to the OS
 # name from /etc/os-release.
@@ -30,16 +27,21 @@
 # Cap concurrent image builds if the generators compete for RAM or disk space.
 # jobs = 2
 
-# Override the generator list for one kernel package base.
-# [hook.kernel_generators]
-# linux-lts = ["booster"]
+# Optional generator-specific settings. These do not select generators.
+# [hook.mkinitcpio]
+# config = "/etc/mkinitcpio.conf"
+# [hook.booster]
+# config = "/etc/booster.yaml"
+# [hook.dracut]
+# config = "/etc/dracut.conf"
+# native_uki = true
 
 # Use a UKI when all configured targets are UEFI with the same CPU and loader
-# architectures. Choose one command-line source. The example uses /etc/kernel/cmdline.
-# To read a different file, replace system_cmdline with cmdline_file. To use
-# hook.cmdline, omit both UKI source keys.
+# architectures. Omit cmdline to inherit the shared source. Use true to require
+# /etc/kernel/cmdline or a path to require a different file.
 # [hook.uki]
-# system_cmdline = true
+# cmdline = true
+# cmdline = "/etc/kernel/custom-cmdline"
 
 # Set these together to sign UKIs with a separate key. Otherwise Bootsmith
 # uses the enrollment signer when configured.
@@ -73,11 +75,12 @@
 # partition = 2
 
 # Reserve free space beyond the peak staging requirement (default 64 MiB).
-# Keep more than two prior menu generations or pin a generation directory.
+# Keep two previous generations by default. Set keep_previous = 0 for no
+# unpinned history. This does not enable artifact or build store cleanup.
 # [retention]
 # minimum_free_bytes = 134217728
 # keep_previous = 4
-# pinned_backups = ["/boot/EFI/limine/.limine-bootsmith-backups/REPLACE_WITH_GENERATION"]
+# pinned_backups = ["/boot/EFI/Bootsmith/.state/backups/261215-8ac31720"]
 
 # List every other menu that can reference the managed files and bind its
 # volumes before enabling shared-file cleanup. Check the planned removals with
@@ -88,6 +91,8 @@
 # Put specific kernel package bases or menu groups first.
 # [menu]
 # kernel_order = ["linux-lts", "linux"]
+# Alternatively, match full kernel IDs with glob patterns.
+# kernel_order = { patterns = ["linux-lts.*", "*"] }
 # group_order = ["Arch Linux", "Other operating systems"]
 
 # Override global options in limine.conf. Removing an override restores the
@@ -105,7 +110,9 @@
 
 # Append to the shared command line for a kernel package base. Use a scalar
 # cmdline instead to replace the entire line for that kernel.
+# Set generator to a name or list to replace the global selection here.
 # [kernels.linux-lts]
+# generator = "booster"
 # cmdline.append = "loglevel=4"
 
 # Enroll the config hash in the loader and sign the loader. On a detected

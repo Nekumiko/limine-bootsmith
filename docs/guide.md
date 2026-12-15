@@ -61,8 +61,9 @@ sudo limine-bootsmith install
 ```
 
 The default loader is `/boot/EFI/limine/limine_x64.efi`, with
-`limine.conf` alongside it. Bootsmith writes `.limine-bootsmith.installed.toml`
-beside the loader so later updates can verify ownership and restore a missing
+`limine.conf` alongside it. Bootsmith writes
+`EFI/Bootsmith/.state/installation.toml` on the ESP so later updates can verify
+ownership and restore a missing
 loader. Plain install rejects an unowned loader, an unowned config, and
 directories containing another `.efi` file. To install alongside another Limine,
 set `loader` and `config` to a separate directory, such as `/boot/EFI/Bootsmith`.
@@ -152,8 +153,10 @@ groups first.
 
 If the menu is missing, `update` builds a fresh one. It can restore a missing
 Bootsmith-owned loader and perform a first install on a clean standard ESP.
-With an existing menu, a build failure can leave the failed kernel's previous
-entries in place while successful builds publish. The command exits nonzero and
+With an existing menu, Bootsmith publishes successful builds even when another
+generator fails for the same kernel. Each generator's normal and fallback images
+stay together. A failed build keeps that generator's previous entries in place
+when available. The command exits nonzero and
 reports `partial` with `--json` when publication completes with failures. A
 kernel build failure stops publication of a fresh menu or first install.
 
@@ -161,7 +164,7 @@ For a partial build, check which previous entries Bootsmith retained and use
 the suggested `rebuild` command for each failed kernel. Retry commands include
 the original deployment overrides. If firmware registration is also pending,
 run the suggested `install` command after resolving the build errors. JSON
-output includes warnings, per-kernel retries in `result.failures` and, when
+output includes warnings, the generator and retry command in each `result.failures` item and, when
 applicable, `result.registration_retry`.
 
 ```sh
@@ -175,8 +178,33 @@ limine-bootsmith reset --dry-run
   `--role wallpaper` or an entry selector to limit its scope.
 - `rebuild` regenerates all installed kernels when no package base is given.
 - `reset` replaces the menu with a fresh one. It saves the existing config, if
-  present, to the sibling `limine.conf.before-repair` file, replacing any earlier
+  present, to `before-repair.conf` in the installation state directory, replacing any earlier
   copy at that path. Set `default_entry` in `[limine]` to select the new default.
+
+## Managed menu entries
+
+Bootsmith keeps ownership information in `#@` source annotations. The visible
+`comment:` shows the installed kernel release. It includes the generator when
+the title omits it and adds `UKI` for unified kernel images.
+
+```ini
+/+Arch Linux
+    #@bootsmith group 1234567890abcdef1234567890abcdef
+//linux-custom
+    #@bootsmith entry linux-custom/booster
+    comment: Linux 6.12 · Booster
+    protocol: linux
+```
+
+This excerpt omits boot paths. A fallback entry adds `fallback` after the
+generator on the annotation line. Entries from `[entries]` use
+`#@bootsmith-settings` followed by their settings key.
+
+Keep annotations with their entries when editing by hand. Leave them out
+when copying an entry to make a manual one. Duplicate or malformed ownership
+annotations prevent an update. Bootsmith refreshes the generated description
+directly below its annotation on rebuild. For a personal description, put an
+ordinary `#` note between the annotation and your `comment:` line.
 
 ## Recovery
 
@@ -191,7 +219,7 @@ rerun `install` to finish firmware registration. After an interrupted loader
 repair, use `install --preserve-boot-order` to retain the current priority.
 
 Replacement saves the previous files in a unique directory under
-`.limine-bootsmith-replacements` beside the loader. While a switch is pending,
+`replacements/` in the installation state directory. While a switch is pending,
 use the recovery commands above. For a completed switch, boot independent
 recovery media, mount the verified ESP, and use the saved `transaction.toml`
 to match each destination and original hash. Restore `old-primary.efi` and
@@ -204,17 +232,90 @@ paths have been tested.
 See the [Arch installation guide](../packaging/arch/README.md) for pacman hooks and
 CachyOS Recovery.
 
+## Boot storage
+
+Use `sudo limine-bootsmith storage` to see the logical size of managed payloads
+on the selected ESP. It reads the inventory and retained menus without taking
+a writer lock. Add `--details` to see each relative path, consuming menu and
+byte offset. Use `--json` for scripts.
+
+This example uses fictional dates and digest prefixes for a standard installation.
+
+```text
+EFI/Bootsmith/
+├── kernels/linux/
+│   ├── vmlinuz/250101-1234abcd.bin
+│   └── booster/250101-5678efab.img
+├── shared/amd-ucode/250101-abcdef01.img
+├── media/wallpaper/250101-2345abcd.qoi
+└── .state/
+    ├── lock
+    ├── inventory.toml
+    ├── installation.toml
+    ├── machines/
+    └── backups/250101-89abcdef/
+        ├── limine.conf
+        └── limine_x64.efi
+```
+
+Bootsmith names files with the UTC publication day (`YYMMDD`) and the first
+eight hex digits of the content digest. Collisions extend the prefix by two
+digits at a time. Full BLAKE2b-512 checksums remain in the inventory and
+checksummed Limine paths. Existing bytes are verified before reuse. An
+unchanged file keeps its original name across rebuilds. Use the menu to
+identify the active generation, since dates can repeat and clocks can change.
+
+Generator entries share the same kernel for a package and standalone microcode
+can serve several kernels. Generated initramfs images live under their generator
+name, with `-fallback` for the fallback variant. UKIs use `-uki` and `.efi`.
+Configured kernels, initrds, EFI images and device trees use `configured/`.
+Explicit references to existing boot files stay external.
+
+For the standard `EFI/limine` installation, the state directory is
+`EFI/Bootsmith/.state`. A menu at the ESP root uses `.state/root`. Other
+installation directories have separate state under `.state/menus/`. All
+writers share one volume lock. Backups and their order index must stay
+together. Never rename a generation manually.
+
+### Reading storage totals
+
+The JSON result reports bytes. For example, the three-kernel test fixture
+used 23,040 bytes with three copies of a 4,096-byte early image and 14,848
+bytes with a single shared copy. The totals below exclude the loader, menu,
+backup documents, filesystem overhead and host build store.
+
+```json
+{
+  "active": 14848,
+  "rollback_only": 0,
+  "reclaimable": 0,
+  "unverifiable": 0,
+  "total": 14848,
+  "shared_files": 1,
+  "blockers": []
+}
+```
+
+Each tracked path counts once. Active includes files used by other retained
+live menus. Rollback-only files have consumers exclusively in retained backups.
+Reclaimable follows the current cleanup policy. Unverifiable includes unused
+files held because menu coverage is incomplete and files that failed verification.
+Missing files contribute zero bytes. A shared file has multiple references.
+Use `cleanup --all --dry-run --details` to preview a one-time purge.
+
 ## Cleanup
 
-`cleanup` rotates ESP backups under `.limine-bootsmith-backups` beside the
-config. If Bootsmith cannot delete an expired file because access is denied
+`cleanup` rotates ESP backups under `backups/` in the installation state
+directory. If Bootsmith cannot delete an expired file because access is denied
 or the file is busy, an otherwise successful update or hook warns and exits
 successfully. Explicit `cleanup` reports the same failure with a nonzero exit
 code. Volume verification and durability failures remain errors.
 
 By default Bootsmith keeps the active generation and two previous generations. Pins, references from retained menus, or verification problems can
 keep additional backups. Use `retention.keep_previous` and
-`retention.pinned_backups` to control the history.
+`retention.pinned_backups` to control the history. Set `keep_previous = 0` to
+rotate out every unpinned, unused previous generation on ordinary updates.
+This setting alone leaves the repair copy and host build store in place.
 
 To delete unused managed files, list every other menu that can reference the
 files in `retention.additional_configs` and bind any extra volumes they use.
@@ -227,6 +328,29 @@ limine-bootsmith cleanup --dry-run --details --complete-inventory
 
 After reviewing the preview, run `cleanup --complete-inventory` to apply it or
 set `retention.complete_inventory = true` to enable file cleanup on updates.
+
+### Start fresh or clear history
+
+Both commands below assume your settings account for **every menu and volume**
+that can use the managed files. List other menus in `retention.additional_configs`
+and configure their volumes first. Both commands override `keep_previous` for one run.
+
+- `sudo limine-bootsmith cleanup --all` keeps the current menu. Add
+  `--dry-run --details` to list eligible files without writing.
+- `sudo limine-bootsmith reset --prune` builds a fresh menu from installed kernels
+  and settings. **Manual edits to the current menu and the previous repair copy
+  will be lost.** Pruning starts only after successful publication. With
+  `--dry-run`, the final file list depends on builds that haven't run yet.
+
+Both commands remove unused managed boot files, unpinned previous generations,
+the verified `before-repair.conf` copy, obsolete builds for this machine
+in `hook.producer_store`, and recognized abandoned staging directories.
+Bootsmith preserves pinned generations and files used by retained menus.
+It leaves settings, loader installation, enrollment, and replacement recovery
+files in place. Cleanup reports the logical size of the selected files in bytes.
+
+If cleanup fails after a reset, the new menu remains published. Resolve the
+reported problem and retry `cleanup --all` with the same settings.
 
 ## Try Bootsmith in a local directory
 

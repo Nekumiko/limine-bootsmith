@@ -74,7 +74,7 @@ fn generates_a_group_linux_fallback_and_uki_and_replays_identical_bytes() {
     let bytes = updated.to_string();
     assert!(bytes.starts_with("/Manual\r\n  protocol: other\r\n"));
     assert!(bytes.contains("  # kept\r\n"));
-    assert!(bytes.contains("kernel-id=pkgbase-hex-6c696e75782b6465627567-fallback"));
+    assert!(bytes.contains("#@bootsmith entry pkgbase-hex-6c696e75782b6465627567 fallback"));
     assert!(bytes.contains("module_path: boot():/early\r\n"));
     let reloaded = text(&bytes);
     let replay = plan_menu_update(&reloaded, &scope, &updates, &policy).unwrap();
@@ -202,12 +202,12 @@ fn linux_to_uki_updates_required_roles_atomically_and_preserves_unowned_text() {
 }
 
 #[test]
-fn checks_serialized_tags_against_requests_inventory_and_legacy_entries() {
+fn checks_menu_id_collisions_in_requests_and_existing_entries() {
     let group = group("Arch");
     let scope = ValidationScope::Single(UEFI);
     let normal = key("linux-fallback", BootVariant::Normal);
     let fallback = key("linux", BootVariant::Fallback);
-    assert_eq!(normal.legacy_tag(), fallback.legacy_tag());
+    assert_eq!(normal.menu_id(), fallback.menu_id());
     let mut changes = ManagedChanges::new().remove(group.clone(), normal);
     changes.add_installed(group.machine(), fallback);
     assert!(matches!(
@@ -215,12 +215,12 @@ fn checks_serialized_tags_against_requests_inventory_and_legacy_entries() {
         Err(ManagedError::Collision { .. })
     ));
 
-    let encoded = key("linux+debug", BootVariant::Normal);
+    let fallback = key("linux", BootVariant::Fallback);
     let existing = text(&format!(
-        "/+Arch\ncomment: machine-id={MACHINE}\n//Legacy\ncomment: kernel-id={}\nprotocol: linux\npath: boot():/legacy\n",
-        encoded.legacy_tag()
+        "/+Arch\n#@bootsmith group {MACHINE}\n//Legacy\n#@bootsmith entry {}\nprotocol: linux\npath: boot():/legacy\n",
+        fallback.menu_id()
     ));
-    let changes = ManagedChanges::new().remove(group, encoded);
+    let changes = ManagedChanges::new().remove(group, fallback);
     assert!(
         matches!(plan_menu_update(&existing, &scope, &changes, &MenuUpdatePolicy::default()), Err(ManagedError::Collision { origins, .. }) if origins.len() == 1)
     );
@@ -246,8 +246,8 @@ fn legacy_title_adoption_is_explicit_and_ambiguous_titles_report_origins() {
         .unwrap()
         .to_string();
     assert_eq!(updated.matches("/+Arch").count(), 1);
-    assert!(updated.contains("kernel-id=linux"));
-    assert!(updated.contains(&format!("machine-id={MACHINE}")));
+    assert!(updated.contains("#@bootsmith entry linux"));
+    assert!(updated.contains(&format!("#@bootsmith group {MACHINE}")));
     let duplicate = text(&format!(
         "{source}\n//linux\nprotocol: linux\npath: boot():/other\n"
     ));
@@ -302,9 +302,9 @@ fn configured_order_is_stable_and_preserves_default_and_manual_slot() {
 #[test]
 fn recovery_order_preserves_manual_slots_across_refreshes() {
     let current = text(&format!(
-        "/+CachyOS\ncomment: machine-id={MACHINE}\n\
-        //Linux\ncomment: kernel-id=linux\nprotocol: linux\npath: boot():/linux\n\
-        //Linux LTS\ncomment: kernel-id=linux-lts\nprotocol: linux\npath: boot():/lts\n\
+        "/+CachyOS\n#@bootsmith group {MACHINE}\n\
+        //Linux\n#@bootsmith entry linux\nprotocol: linux\npath: boot():/linux\n\
+        //Linux LTS\n#@bootsmith entry linux-lts\nprotocol: linux\npath: boot():/lts\n\
         //Manual EFI\nprotocol: efi\npath: boot():/manual.efi\n"
     ));
     let changes = ManagedChanges::new().upsert(ManagedEntry::new(
@@ -363,7 +363,7 @@ fn a_batch_cannot_adopt_one_authored_group_for_two_owners() {
         matches!(plan_menu_update(&current, &ValidationScope::Single(UEFI), &changes, &policy),
         Err(ManagedError::GroupClaim { origin, .. }) if u32::from(origin.line.start()) == 0)
     );
-    assert!(!current.to_string().contains("machine-id="));
+    assert!(!current.to_string().contains("#@bootsmith group "));
 }
 
 #[test]
@@ -372,10 +372,11 @@ fn moves_the_discovered_group_to_the_end_on_creation_and_update() {
         "0123456789abcdef0123456789abcdef".parse().unwrap(),
         EntryTitle::new("Other operating systems").unwrap(),
     )
-    .unwrap();
+    .unwrap()
+    .with_priority(51);
     let changes = ManagedChanges::new()
         .upsert(ManagedEntry::new(
-            group("Arch"),
+            group("Arch").with_priority(51),
             key("linux", BootVariant::Normal),
             linux("Linux", "boot():/linux", &[], None),
         ))
@@ -386,7 +387,7 @@ fn moves_the_discovered_group_to_the_end_on_creation_and_update() {
         ));
     let scope = ValidationScope::Single(UEFI);
     let original =
-        text("/Manual\ncomment: order-priority=1\nprotocol: efi\npath: boot():/manual.efi\n");
+        text("/Manual\ncomment: Manual firmware\nprotocol: efi\npath: boot():/manual.efi\n");
     let misplaced = plan_menu_update(&original, &scope, &changes, &MenuUpdatePolicy::default())
         .unwrap()
         .apply(&original)
@@ -421,7 +422,7 @@ fn moves_the_discovered_group_to_the_end_on_creation_and_update() {
 fn leaves_a_discovered_group_with_a_macro_generated_header_in_place() {
     let other = "0123456789abcdef0123456789abcdef";
     let current = text(&format!(
-        "${{OTHER}}=/+Other operating systems\n${{OTHER}}\ncomment: machine-id={other}\n\
+        "${{OTHER}}=/+Other operating systems\n${{OTHER}}\n#@bootsmith group {other}\n\
          //Windows\nprotocol: efi\npath: boot():/windows.efi\n\
          /Manual\nprotocol: efi\npath: boot():/manual.efi\n"
     ));
@@ -446,7 +447,11 @@ fn leaves_a_discovered_group_with_a_macro_generated_header_in_place() {
         .apply(&current)
         .unwrap();
     assert_eq!(updated.to_string(), baseline.to_string());
-    assert!(updated.to_string().contains("\n${OTHER}\n    comment:"));
+    assert!(
+        updated
+            .to_string()
+            .contains("\n${OTHER}\n#@bootsmith group ")
+    );
     assert!(updated.to_string().contains("//Windows\nprotocol: efi\n"));
     assert!(updated.to_string().contains("path: boot():/linux"));
 }
@@ -455,7 +460,7 @@ fn leaves_a_discovered_group_with_a_macro_generated_header_in_place() {
 fn group_order_reorders_groups_in_place_around_manual_boot_entries() {
     let other = "22222222222222222222222222222222";
     let current = text(&format!(
-        "default_entry: Manual\n/+Arch\ncomment: machine-id={MACHINE}\n//Linux\nprotocol: linux\npath: boot():/linux\n/Manual\nprotocol: efi\npath: boot():/manual.efi\n/+Other\ncomment: machine-id={other}\n//Windows\nprotocol: efi\npath: boot():/windows.efi\n"
+        "default_entry: Manual\n/+Arch\n#@bootsmith group {MACHINE}\n//Linux\nprotocol: linux\npath: boot():/linux\n/Manual\nprotocol: efi\npath: boot():/manual.efi\n/+Other\n#@bootsmith group {other}\n//Windows\nprotocol: efi\npath: boot():/windows.efi\n"
     ));
     let scope = ValidationScope::Single(UEFI);
     let policy = MenuUpdatePolicy {
@@ -484,10 +489,10 @@ fn default_group_order_uses_priority_and_keeps_discovered_entries_last() {
     let low = "22222222222222222222222222222222";
     let other = "0123456789abcdef0123456789abcdef";
     let current = text(&format!(
-        "/+Low\ncomment: machine-id={low} order-priority=5\n//Linux\nprotocol: linux\npath: boot():/low\n\
+        "/+Low\n#@bootsmith group {low} priority=5\n//Linux\nprotocol: linux\npath: boot():/low\n\
          /Manual\nprotocol: efi\npath: boot():/manual.efi\n\
-         /+Arch\ncomment: machine-id={MACHINE}\n//Linux\nprotocol: linux\npath: boot():/arch\n\
-         /+Other\ncomment: machine-id={other} order-priority=100\n//Windows\nprotocol: efi\npath: boot():/windows.efi\n"
+         /+Arch\n#@bootsmith group {MACHINE}\n//Linux\nprotocol: linux\npath: boot():/arch\n\
+         /+Other\n#@bootsmith group {other} priority=100\n//Windows\nprotocol: efi\npath: boot():/windows.efi\n"
     ));
     let scope = ValidationScope::Single(UEFI);
     let mut policy = MenuUpdatePolicy {
@@ -538,11 +543,11 @@ fn moves_the_discovered_group_even_when_priority_sorting_cannot_move_a_macro_gro
     let generated = "33333333333333333333333333333333";
     let current = text(&format!(
         "${{GROUP}}=/+Generated\n\
-         /+Other operating systems\ncomment: machine-id={other}\n//Windows\nprotocol: efi\npath: boot():/windows.efi\n\
-         /+Low\ncomment: machine-id={low} order-priority=5\n//Linux\nprotocol: linux\npath: boot():/low\n\
-         /+Arch\ncomment: machine-id={MACHINE}\n//Linux\nprotocol: linux\npath: boot():/arch\n\
+         /+Other operating systems\n#@bootsmith group {other}\n//Windows\nprotocol: efi\npath: boot():/windows.efi\n\
+         /+Low\n#@bootsmith group {low} priority=5\n//Linux\nprotocol: linux\npath: boot():/low\n\
+         /+Arch\n#@bootsmith group {MACHINE}\n//Linux\nprotocol: linux\npath: boot():/arch\n\
          /Manual\nprotocol: efi\npath: boot():/manual.efi\n\
-         ${{GROUP}}\ncomment: machine-id={generated} order-priority=100\n//Linux\nprotocol: linux\npath: boot():/generated\n"
+         ${{GROUP}}\n#@bootsmith group {generated} priority=100\n//Linux\nprotocol: linux\npath: boot():/generated\n"
     ));
     let scope = ValidationScope::Single(UEFI);
     let policy = MenuUpdatePolicy {
@@ -575,9 +580,9 @@ fn moves_the_discovered_group_even_when_priority_sorting_cannot_move_a_macro_gro
 fn ordering_with_a_generated_child_reports_its_source() {
     let src = format!(
         concat!(
-            "${{CHILD}}=//Generated\n/+Arch\ncomment: machine-id={}\n",
-            "//Literal\ncomment: kernel-id=literal order-priority=1\nprotocol: linux\npath: boot():/literal\n",
-            "${{CHILD}}\ncomment: kernel-id=generated order-priority=99\nprotocol: linux\npath: boot():/generated\n",
+            "${{CHILD}}=//Generated\n/+Arch\n#@bootsmith group {}\n",
+            "//Literal\n#@bootsmith entry literal priority=1\nprotocol: linux\npath: boot():/literal\n",
+            "${{CHILD}}\n#@bootsmith entry generated priority=99\nprotocol: linux\npath: boot():/generated\n",
         ),
         MACHINE
     );
@@ -656,13 +661,13 @@ fn the_last_child_removes_only_an_empty_managed_group_after_the_batch() {
 }
 
 #[test]
-fn a_generator_migration_keeps_the_legacy_id_and_the_resolved_default() {
+fn adding_a_generator_keeps_the_resolved_default() {
     let group = group("Arch");
-    let legacy = key("linux", BootVariant::Normal);
-    let mkinitcpio = legacy.clone().with_generator("mkinitcpio", true).unwrap();
-    let booster = legacy.with_generator("booster", false).unwrap();
+    let base = key("linux", BootVariant::Normal);
+    let mkinitcpio = base.clone().with_generator("mkinitcpio").unwrap();
+    let booster = base.with_generator("booster").unwrap();
     let source = text(&format!(
-        "default_entry: Arch/linux\n/+Arch\ncomment: machine-id={MACHINE}\n//linux\ncomment: kernel-id=linux\nprotocol: linux\npath: boot():/original\n"
+        "default_entry: Arch/linux\n/+Arch\n#@bootsmith group {MACHINE}\n//linux\n#@bootsmith entry linux/mkinitcpio\nprotocol: linux\npath: boot():/original\n"
     ));
     let changes = ManagedChanges::new()
         .upsert(
@@ -708,7 +713,7 @@ fn a_generator_migration_keeps_the_legacy_id_and_the_resolved_default() {
         matches!(view.default_entry(), DefaultEntry::Resolved { entry, .. }
         if entry.title() == "linux (mkinitcpio)" && EntryMetadata::read(entry).unwrap().kernel == Some(mkinitcpio.clone()))
     );
-    assert_eq!(mkinitcpio.legacy_tag(), "linux");
+    assert_eq!(mkinitcpio.menu_id(), "linux.mkinitcpio");
     let replay = plan_menu_update(&both, &scope, &changes, &policy)
         .unwrap()
         .apply(&both)
@@ -731,6 +736,90 @@ fn a_generator_migration_keeps_the_legacy_id_and_the_resolved_default() {
             .apply(&both)
             .unwrap()
             .to_string()
-            .contains("kernel-id=linux.booster")
+            .contains("#@bootsmith entry linux/booster")
+    );
+}
+
+#[test]
+fn only_literal_unambiguous_annotations_claim_an_entry() {
+    let source = text(
+        "/Manual\n# bootsmith entry linux\n#@other entry linux\ncomment: kernel-id=linux machine-id=1234567890abcdef1234567890abcdef\n",
+    );
+    let view = source.semantic(UEFI).unwrap();
+    let metadata = EntryMetadata::read(view.roots().next().unwrap()).unwrap();
+    assert!(metadata.machine_id.is_none() && metadata.kernel.is_none());
+    for bad in [
+        "#@bootsmith entry linux/booster extra",
+        "#@bootsmith entry linux/booster/dracut",
+        "#@bootsmith entry linux/booster\n#@bootsmith entry linux/booster",
+        "#@bootsmith entry linux/booster\n#@bootsmith group 1234567890abcdef1234567890abcdef",
+        "#@bootsmith entry linux/${NAME}",
+        "${MARKER}",
+        "#@bootsmith group invalid",
+    ] {
+        let document = text(&format!(
+            "${{NAME}}=booster\n${{MARKER}}=#@bootsmith entry linux\n/Test\n{bad}\nprotocol: linux\n"
+        ));
+        let view = document.semantic(UEFI).unwrap();
+        let entry = view.roots().next().unwrap();
+        assert!(
+            matches!(
+                EntryMetadata::read(entry),
+                Err(ManagedError::Ambiguous { .. })
+            ),
+            "{bad}"
+        );
+    }
+}
+
+#[test]
+fn kernel_release_changes_preserve_identity_and_personal_comments() {
+    let scope = ValidationScope::Single(UEFI);
+    let update = |source: &Document, description: &str| {
+        let entry = ManagedEntry::new(
+            group("Arch"),
+            key("linux-custom", BootVariant::Normal)
+                .with_generator("booster")
+                .unwrap(),
+            linux("linux-custom", "boot():/kernel", &[], None),
+        )
+        .with_description(Some(description.into()));
+        plan_menu_update(
+            source,
+            &scope,
+            &ManagedChanges::new().upsert(entry),
+            &MenuUpdatePolicy::default(),
+        )
+        .unwrap()
+        .apply(source)
+        .unwrap()
+    };
+    let initial = update(&text(""), "Linux 6.1 · Booster");
+    let next = update(&initial, "Linux 6.2 · Booster");
+    assert_eq!(
+        next.to_string(),
+        initial.to_string().replace("Linux 6.1", "Linux 6.2")
+    );
+    assert_eq!(
+        update(&next, "Linux 6.2 · Booster").to_string(),
+        next.to_string()
+    );
+    let missing = text(
+        &next
+            .to_string()
+            .replace("    comment: Linux 6.2 · Booster\n", ""),
+    );
+    assert_eq!(
+        update(&missing, "Linux 6.2 · Booster").to_string(),
+        next.to_string()
+    );
+    let custom = text(
+        &next
+            .to_string()
+            .replace("Linux 6.2 · Booster", "Linux for work"),
+    );
+    assert_eq!(
+        update(&custom, "Linux 6.3 · Booster").to_string(),
+        custom.to_string()
     );
 }

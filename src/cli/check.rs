@@ -88,7 +88,12 @@ fn execute(args: &Cli, check: &Check, output_dir: Option<&Path>) -> Outcome<Exit
         // bytes past the limit by filling the standard input buffer.
         read_snapshot(File::from(rustix::io::dup(io::stdin())?), source)?
     } else {
-        read_file(source, active, is_active)?
+        read_file(
+            source,
+            active,
+            is_active,
+            settings.as_ref().map(|s| s.boot.as_path()),
+        )?
     };
     let report = check::check(&bytes, mode);
     let counts = Counts::from_report(&report);
@@ -192,9 +197,9 @@ fn selected_targets(
     Ok(targets.into_iter().collect())
 }
 
-fn read_file(path: &Path, active: &Path, is_active: bool) -> Outcome<Vec<u8>> {
+fn read_file(path: &Path, active: &Path, is_active: bool, boot: Option<&Path>) -> Outcome<Vec<u8>> {
     if is_active {
-        require_no_pending_enrollment(active)?;
+        require_no_pending_enrollment(boot, active)?;
     }
     let file_error = |error: io::Error| {
         io::Error::new(
@@ -222,11 +227,11 @@ fn read_file(path: &Path, active: &Path, is_active: bool) -> Outcome<Vec<u8>> {
         || fs::metadata(active).is_ok_and(|meta| same_regular_file(&metadata, &meta));
     let guarded = is_active || active_identity();
     if guarded && !is_active {
-        require_no_pending_enrollment(active)?;
+        require_no_pending_enrollment(boot, active)?;
     }
     let bytes = read_snapshot(file, path)?;
     if guarded || active_identity() {
-        require_no_pending_enrollment(active)?;
+        require_no_pending_enrollment(boot, active)?;
     }
     Ok(bytes)
 }

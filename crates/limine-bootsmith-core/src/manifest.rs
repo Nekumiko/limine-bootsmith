@@ -62,6 +62,7 @@ pub struct ProducedEntry {
     title: String,
     targets: Vec<BootTarget>,
     boot: ProducedBoot,
+    description: Option<String>,
     generated_title: bool,
 }
 
@@ -78,7 +79,13 @@ impl ProducedEntry {
             targets: targets.into(),
             boot,
             generated_title: false,
+            description: None,
         }
+    }
+
+    pub fn with_description(mut self, text: String) -> Self {
+        self.description = Some(text);
+        self
     }
 
     pub fn with_generated_title(mut self) -> Self {
@@ -123,6 +130,7 @@ pub enum ProducedBoot {
 #[derive(Clone, Debug)]
 pub enum ProducedInitrd {
     Artifact(PathBuf),
+    Early(PathBuf),
     Configured { path: PathBuf, origin: PathBuf },
     Reference(crate::config::semantic::FileUri),
 }
@@ -135,22 +143,53 @@ impl From<PathBuf> for ProducedInitrd {
 
 /// Persists complete producer units in content-addressed directories. One
 /// invocation commits all variants together.
-pub struct ProducerStore(PathBuf);
+pub struct ProducerStore {
+    directory: PathBuf,
+    guard: File,
+}
+
+pub(crate) fn obsolete_build(
+    source: &str,
+    machine: crate::managed::MachineId,
+    live: &std::collections::HashSet<Blake2bDigest>,
+) -> Result<Option<BTreeMap<PathBuf, Blake2bDigest>>, ManifestError> {
+    let manifest: Manifest = toml::from_str(source)?;
+    manifest.validate()?;
+    if manifest.group()?.machine() != machine
+        || manifest
+            .entries
+            .iter()
+            .any(|entry| entry.boot.files().all(|asset| live.contains(&asset.digest)))
+    {
+        return Ok(None);
+    }
+    let mut files = BTreeMap::new();
+    for file in manifest.entries.iter().flat_map(|entry| entry.boot.files()) {
+        if file.path != Path::new(&format!("{}.bin", file.digest)) {
+            return Err(ManifestError::Artifact(file.path.clone()));
+        }
+        files.insert(file.path.clone(), file.digest);
+    }
+    Ok(Some(files))
+}
 
 impl ProducerStore {
     pub fn new(directory: &Path) -> io::Result<Self> {
         fs::create_dir_all(directory)?;
-        Ok(Self(directory.canonicalize()?))
+        let directory = directory.canonicalize()?;
+        let guard = File::open(&directory)?;
+        guard.lock_shared()?;
+        Ok(Self { directory, guard })
     }
 
     pub fn directory(&self) -> &Path {
-        &self.0
+        &self.directory
     }
 
     pub fn build_directory(&self) -> io::Result<tempfile::TempDir> {
         tempfile::Builder::new()
             .prefix(".bootsmith-build-")
-            .tempdir_in(&self.0)
+            .tempdir_in(&self.directory)
     }
 
     pub fn persist(
@@ -159,7 +198,9 @@ impl ProducerStore {
         entries: &[ProducedEntry],
         removals: &[KernelKey],
     ) -> Result<PathBuf, ManifestError> {
-        let staging = tempfile::tempdir_in(&self.0)?;
+        let staging = tempfile::Builder::new()
+            .prefix(".bootsmith-stage-")
+            .tempdir_in(&self.directory)?;
         let mut sources = BTreeMap::<PathBuf, Artifact>::new();
         let mut ingest = |source: &Path| -> Result<Artifact, ManifestError> {
             if let Some(artifact) = sources.get(source) {
@@ -171,7 +212,7 @@ impl ProducerStore {
         };
         let manifest = Manifest::from_produced(group, entries, removals, &mut ingest)?;
         let data = toml::to_string_pretty(&manifest)?;
-        let generation = self.0.join(hash_bytes(data.as_bytes()).to_string());
+        let generation = self.directory.join(hash_bytes(data.as_bytes()).to_string());
         let next = generation.join(MANIFEST);
         if !generation.try_exists()? {
             let manifest_path = staging.path().join(MANIFEST);
@@ -202,7 +243,7 @@ impl ProducerStore {
             }
         }
         File::open(&generation)?.sync_all()?;
-        File::open(&self.0)?.sync_all()?;
+        self.guard.sync_all()?;
         Ok(next)
     }
 }
@@ -228,8 +269,6 @@ struct EntryKey {
     variant: BootVariant,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     generator: Option<String>,
-    #[serde(default, skip_serializing_if = "is_false")]
-    legacy_id: bool,
 }
 
 fn is_false(value: &bool) -> bool {
@@ -242,7 +281,6 @@ impl From<&KernelKey> for EntryKey {
             id: key.kernel().to_string(),
             variant: key.variant(),
             generator: key.generator().map(str::to_owned),
-            legacy_id: key.preserves_legacy_id(),
         }
     }
 }
@@ -251,8 +289,7 @@ impl EntryKey {
     fn parse(&self) -> Result<KernelKey, ValueError> {
         let key = KernelKey::new(self.id.parse::<KernelId>()?, self.variant);
         match &self.generator {
-            Some(generator) => key.with_generator(generator, self.legacy_id),
-            None if self.legacy_id => Err(ValueError::Invalid("generator identity")),
+            Some(generator) => key.with_generator(generator),
             None => Ok(key),
         }
     }
@@ -265,6 +302,8 @@ struct ManifestEntry {
     title: String,
     targets: Vec<String>,
     boot: ManifestBoot,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    description: Option<String>,
     #[serde(default, skip_serializing_if = "is_false")]
     generated_title: bool,
 }
@@ -338,6 +377,15 @@ struct Artifact {
         skip_serializing_if = "Option::is_none"
     )]
     configured_origin: Option<Blake2bDigest>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    early: Option<String>,
+}
+
+#[derive(Clone, Copy)]
+enum Destination<'a> {
+    Offline(crate::deployment::layout::Day),
+    Preview(&'a Path, &'a Path, crate::deployment::layout::Day),
+    Locked(&'a LockedConfig),
 }
 
 impl Artifact {
@@ -358,6 +406,7 @@ impl Artifact {
             digest,
             gzip: false,
             configured_origin: None,
+            early: None,
         })
     }
 
@@ -399,20 +448,23 @@ impl Artifact {
         machine: MachineId,
         key: &KernelKey,
         kind: AssetKind,
-        lock: Option<&LockedConfig>,
+        destination: Destination<'_>,
         artifacts: &mut Vec<StagedArtifact>,
     ) -> Result<crate::config::semantic::FileUri, ManifestError> {
-        let asset = match (self.configured_origin, kind) {
-            (Some(origin), AssetKind::Initramfs) => StagedArtifact::configured_identity(
+        let asset = match (self.configured_origin, self.early.as_deref(), kind) {
+            (Some(origin), None, AssetKind::Initramfs) => StagedArtifact::configured_identity(
                 source,
                 origin,
                 ConfiguredAssetRole::Initrd,
                 None,
             )?,
-            (None, _) => StagedArtifact::from_file(source, machine, key, kind)?,
+            (None, Some(label), AssetKind::Initramfs) => {
+                StagedArtifact::early(source, machine, label)?
+            }
+            (None, None, _) => StagedArtifact::from_file(source, machine, key, kind)?,
             _ => {
                 return Err(ManifestError::Invalid(
-                    "configured origin is only valid for an initrd",
+                    "early role and configured origin are mutually exclusive initrd attributes",
                 ));
             }
         }
@@ -420,9 +472,13 @@ impl Artifact {
         if asset.digest() != self.digest {
             return Err(ManifestError::Artifact(source.into()));
         }
-        let asset = lock.map_or(Ok(asset.clone()), |lock| {
-            lock.resolve_asset_collision(asset)
-        })?;
+        let asset = match destination {
+            Destination::Locked(lock) => lock.resolve_in_batch(asset, artifacts)?,
+            Destination::Preview(boot, config, day) => {
+                asset.preview_destination(day, boot, config, artifacts)?
+            }
+            Destination::Offline(day) => asset.in_batch(artifacts, day)?,
+        };
         let uri = asset.uri()?;
         artifacts.push(asset);
         Ok(uri)
@@ -471,6 +527,18 @@ impl Manifest {
                                 ProducedInitrd::Artifact(file) => {
                                     ManifestInitrd::Artifact(ingest(file)?)
                                 }
+                                ProducedInitrd::Early(path) => {
+                                    let mut artifact = ingest(path)?;
+                                    artifact.early = Some(
+                                        match path.file_name().and_then(|n| n.to_str()) {
+                                            Some("amd-ucode.img") => "amd-ucode",
+                                            Some("intel-ucode.img") => "intel-ucode",
+                                            _ => "early-initrd",
+                                        }
+                                        .to_owned(),
+                                    );
+                                    ManifestInitrd::Artifact(artifact)
+                                }
                                 ProducedInitrd::Configured { path, origin } => {
                                     let mut artifact = ingest(path)?;
                                     artifact.configured_origin =
@@ -513,6 +581,7 @@ impl Manifest {
                 targets: entry.targets.iter().map(ToString::to_string).collect(),
                 boot,
                 generated_title: entry.generated_title,
+                description: entry.description.clone(),
             });
         }
         manifest.validate()?;
@@ -653,6 +722,7 @@ impl LoadedManifest {
                 digest,
                 gzip: false,
                 configured_origin: None,
+                early: None,
             })
         })?;
         let canonical_text = toml::to_string_pretty(&manifest)?;
@@ -718,6 +788,15 @@ pub fn plan_manifest_inputs(
     inputs: &[ManifestInput<'_>],
     policy: &MenuUpdatePolicy,
 ) -> Result<ManifestPlan, ManifestError> {
+    plan_manifest_deployment(current, scope, inputs, policy, None)
+}
+pub fn plan_manifest_deployment(
+    current: &Document,
+    scope: &ValidationScope,
+    inputs: &[ManifestInput<'_>],
+    policy: &MenuUpdatePolicy,
+    target: Option<(&Path, &Path, Option<&LockedConfig>)>,
+) -> Result<ManifestPlan, ManifestError> {
     compile_manifests(
         current,
         scope,
@@ -732,7 +811,14 @@ pub fn plan_manifest_inputs(
         }),
         policy,
         &[],
-        None,
+        match target {
+            Some((_, _, Some(lock))) => Destination::Locked(lock),
+            Some((boot, config, None)) => {
+                Destination::Preview(boot, config, crate::deployment::layout::Day::now())
+            }
+            None => Destination::Offline(crate::deployment::layout::Day::now()),
+        },
+        &[],
     )
 }
 
@@ -749,7 +835,8 @@ pub fn plan_manifests_with_installed(
         paths.iter().map(|path| LoadedManifest::read(path)),
         policy,
         installed,
-        None,
+        Destination::Offline(crate::deployment::layout::Day::now()),
+        &[],
     )
 }
 
@@ -760,6 +847,7 @@ pub fn plan_manifests_for_update(
     paths: &[PathBuf],
     policy: &MenuUpdatePolicy,
     installed: &[(MachineId, KernelKey)],
+    reserved: &[StagedArtifact],
 ) -> Result<ManifestPlan, ManifestError> {
     compile_manifests(
         current,
@@ -767,7 +855,8 @@ pub fn plan_manifests_for_update(
         paths.iter().map(|path| LoadedManifest::read(path)),
         policy,
         installed,
-        Some(lock),
+        Destination::Locked(lock),
+        reserved,
     )
 }
 
@@ -787,7 +876,8 @@ pub fn plan_produced_entries<'a>(
             .map(|(group, entries, removals)| LoadedManifest::produced(group, entries, removals)),
         policy,
         installed,
-        None,
+        Destination::Offline(crate::deployment::layout::Day::now()),
+        &[],
     )
 }
 
@@ -797,13 +887,14 @@ fn compile_manifests(
     manifests: impl IntoIterator<Item = Result<LoadedManifest, ManifestError>>,
     policy: &MenuUpdatePolicy,
     installed: &[(MachineId, KernelKey)],
-    lock: Option<&LockedConfig>,
+    destination: Destination<'_>,
+    reserved: &[StagedArtifact],
 ) -> Result<ManifestPlan, ManifestError> {
     let mut changes = ManagedChanges::new();
     for (owner, key) in installed {
         changes.add_installed(*owner, key.clone());
     }
-    let mut artifacts = Vec::new();
+    let mut artifacts = reserved.to_vec();
     let mut initrd_references = Vec::new();
     let mut efi_images = Vec::new();
     let mut fingerprints = Vec::new();
@@ -829,7 +920,7 @@ fn compile_manifests(
                     group.machine(),
                     &key,
                     kind,
-                    lock,
+                    destination,
                     artifacts,
                 )
             };
@@ -895,7 +986,8 @@ fn compile_manifests(
             changes.push_upsert(
                 ManagedEntry::new(group.clone(), key, spec)
                     .for_targets(wanted)
-                    .with_generated_title(entry.generated_title),
+                    .with_generated_title(entry.generated_title)
+                    .with_description(entry.description.clone()),
             );
         }
         for key in &loaded.manifest.remove {
@@ -906,6 +998,8 @@ fn compile_manifests(
             fingerprints.push((path, loaded.fingerprint));
         }
     }
+    // The caller publishes the reserved files with its settings entries.
+    artifacts.drain(..reserved.len());
     let plan = plan_menu_update(current, scope, &changes, policy)?;
     Ok(ManifestPlan {
         revision: current.revision(),

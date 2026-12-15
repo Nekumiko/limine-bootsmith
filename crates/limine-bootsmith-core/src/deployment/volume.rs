@@ -184,6 +184,7 @@ fn mount_id(file: &File) -> io::Result<u64> {
 
 #[derive(Debug)]
 pub(super) struct MountedRoot {
+    fat: bool,
     root: File,
     path: PathBuf,
     mount_id: u64,
@@ -216,6 +217,7 @@ impl MountedRoot {
             expected.verify(path, mount_id, &root)?;
         }
         let mounted = Self {
+            fat: super::layout::is_fat(&rustix::fs::fstatfs(&root).map_err(io::Error::from)?),
             root,
             path: path.into(),
             mount_id,
@@ -225,6 +227,20 @@ impl MountedRoot {
         Ok(mounted)
     }
 
+    pub(super) fn installation(&self, directory: &Path) -> io::Result<(PathBuf, String)> {
+        Ok(super::layout::installation_paths(
+            &self.path,
+            self.relative(directory)?,
+            self.fat,
+        ))
+    }
+
+    pub(super) fn state(&self, directory: &Path) -> PathBuf {
+        self.installation(directory)
+            .expect("validated deployment directory")
+            .0
+    }
+
     pub(super) fn path(&self) -> &Path {
         &self.path
     }
@@ -232,6 +248,7 @@ impl MountedRoot {
     pub(super) fn try_clone(&self) -> io::Result<Self> {
         Ok(Self {
             root: self.root.try_clone()?,
+            fat: self.fat,
             path: self.path.clone(),
             mount_id: self.mount_id,
             expected: self.expected.clone(),
