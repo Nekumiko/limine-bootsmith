@@ -26,3 +26,19 @@ See [CLI UX guidelines](docs/cli-ux.md) for examples and test cases.
 7. **Require proof before reclamation.** Verify ownership and rule out remaining references before deletion. Treat rollback, repair, and pending recovery dependencies as live.
 8. **Design writes for recovery.** Make interrupted transitions recognizable and safe to resume or reverse. Test failure and retry at durability boundaries.
 9. **Make guarantees explicit at boundaries.** Encode safety assumptions in validated types or explicit state, or check them where the operation depends on them.
+
+## Git commit messages
+
+- Use `<type>: <summary>` for ordinary commits. Choose `feat` for new behavior, `fix` for bug fixes, `refactor` for changes that preserve behavior, `perf` for performance improvements, `docs` for documentation, `test` for tests, and `chore` for maintenance.
+- Start the summary with a lowercase imperative verb, name the specific outcome, and omit the final period. Aim for 72 characters or fewer including the prefix.
+- Keep each commit focused on one logical change. When the reason or consequences are unclear from the subject, add a blank line and explain them in the body.
+- Reserve `Release <version> with <highlight>` for release commits. Use the bare version number and summarize the main user-facing change.
+
+Examples
+
+```text
+fix: preserve repair copies when a reset changes nothing
+feat: automate Limine setup through Arch hooks
+docs: define the Git commit message convention
+Release 0.3.2 with full cleanup of unpinned backups
+```
