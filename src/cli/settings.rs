@@ -12,7 +12,7 @@ use limine_bootsmith::{
     },
     deployment::{
         BootMedium, DiskCoordinate, DiskResolver, EspIdentity, LimineEnrollment, LocalVolume,
-        LockedConfig, PublicationMode, RetentionPolicy,
+        LockedConfig, PublicationMode, RetentionPolicy, resolve_prospective_path,
     },
     managed::{AdoptionPolicy, MachineId, ManagedGroup, ManagedOrder},
 };
@@ -1776,29 +1776,6 @@ impl Settings {
             None => Ok(0),
         }
     }
-}
-
-fn resolve_prospective_path(path: &Path) -> io::Result<PathBuf> {
-    for ancestor in path.ancestors() {
-        match ancestor.canonicalize() {
-            Ok(base) => {
-                let relative = path.strip_prefix(ancestor).expect("ancestor prefix");
-                if relative
-                    .components()
-                    .all(|part| matches!(part, std::path::Component::Normal(_)))
-                {
-                    return Ok(base.join(relative));
-                }
-                break;
-            }
-            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
-            Err(error) => return Err(error),
-        }
-    }
-    Err(io::Error::other(format!(
-        "cannot resolve {} to a directory",
-        path.display()
-    )))
 }
 
 #[derive(Default, Deserialize)]

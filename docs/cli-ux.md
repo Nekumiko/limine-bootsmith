@@ -51,6 +51,10 @@ achieve. The same problem can deserve different outcomes in different commands.
 | Already current, no relevant hook targets, or optional feature disabled | Finish quietly | Success |
 | Optional discovery incomplete or old backup could not be pruned after a successful update | Keep uncertain files, summarize the issue once | Success with warning |
 | Explicit cleanup cannot remove an eligible backup | Report the affected path and reason | Nonzero, partial if other work succeeded |
+| Kernel metadata cannot be inspected | Preserve uncertain entries and queued removals. Report the affected path and continue independently verifiable builds. | Nonzero for incomplete requested work |
+| Two installed versions share a package base | Exclude both from preview and execution. Report the conflict before building either version. | Nonzero for affected requests |
+| Reset, fresh installation or snapshot reconciliation has an incomplete inventory | Leave the active menu intact and explain which kernel files need repair. | Nonzero, error |
+| Explicit cleanup cannot establish workspace ownership or generator inactivity | Keep the workspace and report the blocker. Retry after the generator exits or ownership is resolved. | Nonzero for incomplete cleanup |
 | One requested kernel fails while others publish safely | Name the failed kernel and say whether its previous entry was retained | Nonzero, partial |
 | Firmware confirms registration but keeps another entry first | Report the registered entry and the exact command to prioritize it | Success with warning |
 | Install writes files but cannot confirm firmware registration | Report both facts and the retry action | Nonzero, partial |

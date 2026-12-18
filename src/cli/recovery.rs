@@ -49,6 +49,7 @@ pub(super) fn run(settings: Settings, args: &Cli, phase: RecoveryPhase) -> Outco
     if matches!(phase, RecoveryPhase::Prepare) {
         let hook = settings.hook.as_ref().expect("recovery hook defaults");
         let inventory = KernelInventory::pacman(&hook.modules)?;
+        inventory.complete()?;
         validate_kernels(io::stdin().lock(), &inventory)?;
         fs::File::open(settings.loader_path().expect("recovery loader"))?;
         return Ok(ResultOutput::new(
@@ -66,6 +67,7 @@ pub(super) fn run(settings: Settings, args: &Cli, phase: RecoveryPhase) -> Outco
     settings.bind_installed_loader(&lock)?;
     let hook = settings.hook.as_ref().expect("recovery hook defaults");
     let inventory = KernelInventory::pacman(&hook.modules)?;
+    inventory.complete()?;
     let managed_fallback = lock.has_fallback_record()?;
     let scope = settings.scope()?;
     let resolver =

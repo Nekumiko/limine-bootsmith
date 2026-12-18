@@ -141,12 +141,7 @@ impl From<PathBuf> for ProducedInitrd {
     }
 }
 
-/// Persists complete producer units in content-addressed directories. One
-/// invocation commits all variants together.
-pub struct ProducerStore {
-    directory: PathBuf,
-    guard: File,
-}
+pub use crate::deployment::producer::{BuildDirectory, ProducerStore};
 
 pub(crate) fn obsolete_build(
     source: &str,
@@ -174,33 +169,13 @@ pub(crate) fn obsolete_build(
 }
 
 impl ProducerStore {
-    pub fn new(directory: &Path) -> io::Result<Self> {
-        fs::create_dir_all(directory)?;
-        let directory = directory.canonicalize()?;
-        let guard = File::open(&directory)?;
-        guard.lock_shared()?;
-        Ok(Self { directory, guard })
-    }
-
-    pub fn directory(&self) -> &Path {
-        &self.directory
-    }
-
-    pub fn build_directory(&self) -> io::Result<tempfile::TempDir> {
-        tempfile::Builder::new()
-            .prefix(".bootsmith-build-")
-            .tempdir_in(&self.directory)
-    }
-
     pub fn persist(
         &self,
         group: &ManagedGroup,
         entries: &[ProducedEntry],
         removals: &[KernelKey],
     ) -> Result<PathBuf, ManifestError> {
-        let staging = tempfile::Builder::new()
-            .prefix(".bootsmith-stage-")
-            .tempdir_in(&self.directory)?;
+        let staging = self.stage()?;
         let mut sources = BTreeMap::<PathBuf, Artifact>::new();
         let mut ingest = |source: &Path| -> Result<Artifact, ManifestError> {
             if let Some(artifact) = sources.get(source) {
@@ -212,19 +187,16 @@ impl ProducerStore {
         };
         let manifest = Manifest::from_produced(group, entries, removals, &mut ingest)?;
         let data = toml::to_string_pretty(&manifest)?;
-        let generation = self.directory.join(hash_bytes(data.as_bytes()).to_string());
+        let generation = self
+            .directory()
+            .join(hash_bytes(data.as_bytes()).to_string());
         let next = generation.join(MANIFEST);
         if !generation.try_exists()? {
             let manifest_path = staging.path().join(MANIFEST);
             fs::write(&manifest_path, &data)?;
             File::open(&manifest_path)?.sync_all()?;
             File::open(staging.path())?.sync_all()?;
-            // A complete concurrent generation always has a nonempty directory.
-            if let Err(error) = fs::rename(staging.path(), &generation)
-                && !generation.try_exists()?
-            {
-                return Err(error.into());
-            }
+            self.commit(staging, &generation)?;
         }
 
         let stored = LoadedManifest::read(&next)?;
@@ -243,7 +215,7 @@ impl ProducerStore {
             }
         }
         File::open(&generation)?.sync_all()?;
-        self.guard.sync_all()?;
+        self.sync()?;
         Ok(next)
     }
 }
@@ -840,11 +812,25 @@ pub fn plan_manifests_with_installed(
     )
 }
 
+#[derive(Debug, Clone)]
+pub struct AdditionalEntries {
+    pub group: ManagedGroup,
+    pub entries: Vec<ProducedEntry>,
+    pub removals: Vec<KernelKey>,
+}
+
+/// Generated payloads have persisted manifests. Discovery batches already
+/// reference their sources and need no permanent generation in the build store.
+pub struct UpdateInputs<'a> {
+    pub paths: &'a [PathBuf],
+    pub discovered: &'a [AdditionalEntries],
+}
+
 pub fn plan_manifests_for_update(
     lock: &LockedConfig,
     current: &Document,
     scope: &ValidationScope,
-    paths: &[PathBuf],
+    inputs: UpdateInputs<'_>,
     policy: &MenuUpdatePolicy,
     installed: &[(MachineId, KernelKey)],
     reserved: &[StagedArtifact],
@@ -852,7 +838,19 @@ pub fn plan_manifests_for_update(
     compile_manifests(
         current,
         scope,
-        paths.iter().map(|path| LoadedManifest::read(path)),
+        inputs
+            .paths
+            .iter()
+            .map(|path| LoadedManifest::read(path))
+            .chain(
+                inputs
+                    .discovered
+                    .iter()
+                    .filter(|batch| !batch.entries.is_empty() || !batch.removals.is_empty())
+                    .map(|batch| {
+                        LoadedManifest::produced(&batch.group, &batch.entries, &batch.removals)
+                    }),
+            ),
         policy,
         installed,
         Destination::Locked(lock),
@@ -1164,5 +1162,40 @@ impl ManifestPlan {
         let mut publication = lock.prepare(request)?.apply(observer)?;
         publication.report.efi_images = efi_images;
         Ok(publication)
+    }
+}
+
+#[cfg(test)]
+mod retention_tests {
+    use super::*;
+    use proptest::prelude::*;
+
+    proptest! {
+        #[test]
+        fn more_live_references_never_authorize_more_deletions(
+            initial in prop::collection::btree_set(0..5u8,0..6),
+            extra in prop::collection::btree_set(0..5u8,0..6)
+        ) {
+            let machine="1234567890abcdef1234567890abcdef".parse().unwrap();
+            let group=ManagedGroup::new(machine,EntryTitle::new("Test").unwrap()).unwrap();
+            let target="UEFI/x86-64/x86-64".parse().unwrap();
+            let entry=ProducedEntry::new(
+                KernelKey::new("linux".parse().unwrap(),BootVariant::Normal),
+                EntryTitle::new("Linux").unwrap(), &[target],
+                ProducedBoot::Linux{kernel:"0".into(),initrds:vec!["1".into()],command_line:None}
+            );
+            let digest=|i:u8|hash_bytes(&[i]);
+            let manifest=Manifest::from_produced(&group,&[entry],&[],|path|{
+                let digest=digest(path.to_str().unwrap().parse().unwrap());
+                Ok(Artifact{digest,path:format!("{digest}.bin").into(),gzip:false,configured_origin:None,early:None})
+            }).unwrap();
+            let source=toml::to_string(&manifest).unwrap();
+            let mut live=initial.iter().copied().map(digest).collect();
+            let before=obsolete_build(&source,machine,&live).unwrap().is_some();
+            live.extend(extra.into_iter().map(digest));
+            let after=obsolete_build(&source,machine,&live).unwrap().is_some();
+            prop_assert!(!after || before);
+            prop_assert_eq!(after,!(live.contains(&digest(0)) && live.contains(&digest(1))));
+        }
     }
 }

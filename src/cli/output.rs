@@ -194,14 +194,14 @@ impl ResultOutput {
         if json && let Some(details) = self.json_details.take() {
             match details {
                 JsonDetails::UpdatePreview(preview) => {
-                    let mut data = preview.into_json()?;
-                    if let Some(prune) = self.data.get_mut("prune_after_publication") {
-                        data["prune_after_publication"] = prune.take();
+                    let Value::Object(mut data) = preview.into_json()? else {
+                        unreachable!("update preview is an object")
+                    };
+                    // Keep all supplemental results added by the command.
+                    if let Value::Object(extra) = self.data {
+                        data.extend(extra);
                     }
-                    if let Some(installation) = self.data.get_mut("installation") {
-                        data["installation"] = installation.take();
-                    }
-                    self.data = data;
+                    self.data = Value::Object(data);
                 }
                 JsonDetails::Publication { report, recovery } => {
                     self.data["publication"] =

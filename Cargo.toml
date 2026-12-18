@@ -9,6 +9,8 @@ rust-version = "1.100.1"
 license = "MIT"
 
 [workspace.dependencies]
+proptest = { version = "1", default-features = false, features = ["std"] }
+rustix = { version = "1.1.6", features = ["fs"] }
 limine-config = { path = "crates/limine-config" }
 limine-bootsmith-core = { path = "crates/limine-bootsmith-core" }
 thiserror = "2.0.21"
@@ -34,11 +36,11 @@ tempfile.workspace = true
 serde.workspace = true
 toml.workspace = true
 clap = { version = "4.6.10", features = ["derive"] }
-rustix = { version = "1.1.6", features = ["fs", "mount", "process", "thread"] }
+rustix = { workspace = true, features = ["mount", "process", "thread"] }
 anstream = "1.0.0"
 anstyle = "1.0.14"
 serde_json = "1.0"
 miette = { version = "7.6", features = ["fancy-no-syscall"] }
 
 [dev-dependencies]
-proptest = { version = "1", default-features = false, features = ["std"] }
+proptest.workspace = true

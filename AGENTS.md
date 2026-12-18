@@ -14,3 +14,15 @@ The project’s design is still evolving during `0.x.y`. Support only the curren
 8. **Report the outcome.** Keep success brief. Exit nonzero for incomplete requested work and explain what succeeded, what remains usable, and how to recover.
 
 See [CLI UX guidelines](docs/cli-ux.md) for examples and test cases.
+
+## Core architecture principles
+
+1. **Distinguish absence from uncertainty.** Never infer removal from incomplete discovery. Keep missing, unavailable, invalid, and unresolved states distinct.
+2. **Keep identities independent.** Distinguish logical entries, artifact contents, volumes, configuration revisions, and deployment generations. A change to one need not change the others.
+3. **Bind evidence to its context.** Revalidate when the revision, artifacts, volumes, or boot targets covered by a check change.
+4. **Resolve semantics, preserve authorship.** Evaluate macros, aliases, and defaults for each affected target. Trace edits back to the authored source and preserve unrelated text.
+5. **Read broadly, write narrowly.** Account for every consumer of shared state. Limit changes to what the operation is authorized to manage.
+6. **Choose atomicity by dependency.** Commit dependent changes together and publish independent successes separately. Distinguish planned, committed, and deferred work.
+7. **Require proof before reclamation.** Verify ownership and rule out remaining references before deletion. Treat rollback, repair, and pending recovery dependencies as live.
+8. **Design writes for recovery.** Make interrupted transitions recognizable and safe to resume or reverse. Test failure and retry at durability boundaries.
+9. **Make guarantees explicit at boundaries.** Encode safety assumptions in validated types or explicit state, or check them where the operation depends on them.

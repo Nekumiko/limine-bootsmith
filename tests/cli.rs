@@ -1963,10 +1963,9 @@ printf 'initrd' > "$destination""#,
     let repair = boot.join("EFI/Bootsmith/.state/root/before-repair.conf");
     let old = fs::read_dir(&store)
         .unwrap()
-        .next()
-        .unwrap()
-        .unwrap()
-        .path();
+        .map(|e| e.unwrap().path())
+        .find(|p| p.join("entries.toml").is_file())
+        .unwrap();
     let inventory = boot.join("EFI/Bootsmith/.state/root/inventory.toml");
     let missing = root.join("missing.toml");
     fs::rename(&inventory, &missing).unwrap();
@@ -1975,9 +1974,21 @@ printf 'initrd' > "$destination""#,
     assert!(old.exists());
     fs::rename(&missing, &inventory).unwrap();
 
-    let temp_build = store.join(".bootsmith-build-aBc123");
+    let foreign_build = store.join(".bootsmith-build-aBc123");
+    let foreign_stage = store.join(".bootsmith-stage-bCd456");
+    fs::create_dir(&foreign_build).unwrap();
+    fs::create_dir(&foreign_stage).unwrap();
+    fs::write(foreign_build.join("vmlinuz"), "private").unwrap();
+    fs::write(foreign_stage.join("entries.toml"), "private").unwrap();
+    let workspace = store.join(".bootsmith-work/1234567890abcdef1234567890abcdef");
+    let temp_build = workspace.join("build-aBc123");
+    let temp_stage = workspace.join("stage-bCd456");
+    fs::create_dir(&temp_stage).unwrap();
+    fs::write(temp_stage.join(".tmpABC123"), "interrupted").unwrap();
     fs::create_dir(&temp_build).unwrap();
     fs::write(temp_build.join("vmlinuz"), "stale").unwrap();
+    fs::create_dir_all(temp_build.join("normal/tmp")).unwrap();
+    fs::write(temp_build.join("normal/tmp/dracut.log"), "stale").unwrap();
     let foreign = store.join("personal");
     fs::create_dir(&foreign).unwrap();
     fs::write(&kernel, "kernel two").unwrap();
@@ -1998,7 +2009,9 @@ printf 'initrd' > "$destination""#,
     assert!(report["reclaimed_bytes"].as_u64().unwrap() > 0);
     assert!(!old.exists() && !temp_build.exists() && !repair.exists());
     assert!(foreign.exists());
-    assert_eq!(fs::read_dir(&store).unwrap().count(), 2);
+    assert_eq!(fs::read_dir(&store).unwrap().count(), 5);
+    assert!(!temp_stage.exists());
+    assert!(foreign_build.join("vmlinuz").exists() && foreign_stage.join("entries.toml").exists());
     assert!(
         fs::read_to_string(&config)
             .unwrap()
@@ -2063,7 +2076,9 @@ printf 'initrd' > "$destination""#,
     }
     assert!(!repair.exists() && !backups.exists());
     assert_eq!(ok(&["cleanup", "--all"])["changed"], false);
-    assert_eq!(fs::read_dir(&store).unwrap().count(), 2);
+    assert_eq!(fs::read_dir(&store).unwrap().count(), 5);
+    assert!(!temp_stage.exists());
+    assert!(foreign_build.join("vmlinuz").exists() && foreign_stage.join("entries.toml").exists());
     let damaged = store.join("a".repeat(128));
     fs::create_dir(&damaged).unwrap();
     fs::write(damaged.join("entries.toml"), "damaged").unwrap();
@@ -2095,4 +2110,114 @@ printf 'initrd' > "$destination""#,
         fs::read_to_string(&repair).unwrap(),
         "# user's replacement\n"
     );
+}
+
+#[test]
+fn discovery_and_planning_preserve_uncertain_entries() {
+    use std::os::unix::fs::{PermissionsExt, symlink};
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+    let output = root.join("trial");
+    let config = output.join("boot/limine.conf");
+    fs::create_dir_all(config.parent().unwrap()).unwrap();
+    let second = root.join("modules/6.2");
+    for version in ["6.1", "6.2"] {
+        let dir = root.join("modules").join(version);
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join("pkgbase"), "linux").unwrap();
+        fs::write(dir.join("vmlinuz"), version).unwrap();
+    }
+    fs::write(root.join("settings.toml"),"[hook]\nmodules='modules'\ngroup='Trial'\ncmdline='rw'\ngenerator='booster'\nmachine='1234567890abcdef1234567890abcdef'\n").unwrap();
+    for (name, script) in [
+        (
+            "pacman",
+            r#"for v in 6.1 6.2; do echo "linux $ROOT/modules/$v/pkgbase"; done"#,
+        ),
+        (
+            "booster",
+            r#"echo started >> "$ROOT/calls"; for destination do :; done; printf initrd > "$destination""#,
+        ),
+    ] {
+        let path = root.join(name);
+        fs::write(&path, format!("#!/bin/sh\n{script}\n")).unwrap();
+        fs::set_permissions(path, fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    let run = |args: &[&str]| {
+        command(root)
+            .env("LIMINE_BOOTSMITH_OUTPUT_DIR", &output)
+            .env("ROOT", root)
+            .env("PATH", root)
+            .args(args)
+            .arg("--json")
+            .output()
+            .unwrap()
+    };
+    for args in [&["update", "--dry-run"][..], &["update"]] {
+        let out = run(args);
+        assert!(!out.status.success());
+        assert!(json(&out).to_string().contains("same pkgbase"));
+        assert!(!root.join("calls").exists());
+    }
+    let base = second.join("pkgbase");
+    fs::write(&base, "linux-lts").unwrap();
+    success(run(&["update"]));
+    let before = fs::read(&config).unwrap();
+    fs::remove_file(&base).unwrap();
+    symlink("pkgbase", &base).unwrap();
+    for args in [&["update"][..], &["reset"], &["reset", "--dry-run"]] {
+        let out = run(args);
+        assert!(!out.status.success());
+        assert!(json(&out).to_string().contains("pkgbase"));
+        assert_eq!(fs::read(&config).unwrap(), before);
+    }
+    fs::remove_file(&base).unwrap();
+    assert!(!run(&["reset"]).status.success());
+    fs::rename(&config, root.join("saved")).unwrap();
+    assert!(!run(&["update"]).status.success());
+    assert!(!config.exists());
+    fs::rename(root.join("saved"), &config).unwrap();
+    fs::write(&base, "linux-lts").unwrap();
+    symlink("modules.builtin", second.join("modules.builtin")).unwrap();
+    fs::write(root.join("modules/6.1/vmlinuz"), "new").unwrap();
+    let preview = run(&["update", "--dry-run"]);
+    assert!(!preview.status.success());
+    let preview = json(&preview);
+    assert_eq!(
+        preview["result"]["discovery_issues"][0]["pkgbase"],
+        "linux-lts"
+    );
+    let partial = run(&["update"]);
+    assert!(!partial.status.success());
+    let result = json(&partial);
+    assert_eq!(result["result"]["built"], 1, "{result}");
+    assert_eq!(
+        result["result"]["discovery_issues"][0]["pkgbase"],
+        "linux-lts"
+    );
+    assert!(fs::read_to_string(&config).unwrap().contains("linux-lts"));
+    success(run(&["rebuild", "linux", "--dry-run"]));
+    success(run(&["rebuild", "linux"]));
+    let queue = output
+        .join("boot/EFI/Bootsmith/.state/root/machines/removals-1234567890abcdef1234567890abcdef");
+    fs::create_dir_all(queue.parent().unwrap()).unwrap();
+    fs::write(&queue, "linux-old\n").unwrap();
+    let calls = fs::read(root.join("calls")).unwrap();
+    let preview = run(&["rebuild", "linux", "--dry-run"]);
+    assert!(!preview.status.success());
+    assert_eq!(fs::read(root.join("calls")).unwrap(), calls);
+    assert_eq!(fs::read_to_string(&queue).unwrap(), "linux-old\n");
+    let applied = run(&["rebuild", "linux"]);
+    assert!(!applied.status.success());
+    for out in [&preview, &applied] {
+        let data = json(out);
+        assert_eq!(data["status"], "partial", "{data}");
+        assert_eq!(
+            data["result"]["discovery_issues"],
+            result["result"]["discovery_issues"]
+        );
+    }
+    assert_eq!(fs::read_to_string(&queue).unwrap(), "linux-old\n");
+    fs::remove_file(second.join("modules.builtin")).unwrap();
+    success(run(&["update"]));
+    assert!(!queue.exists());
 }

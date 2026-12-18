@@ -160,6 +160,25 @@ when available. The command exits nonzero and
 reports `partial` with `--json` when publication completes with failures. A
 kernel build failure stops publication of a fresh menu or first install.
 
+Bootsmith checks package ownership and kernel files before planning builds.
+If a kernel cannot be inspected, `update` can still rebuild kernels whose
+package bases are known to be unique. It preserves uncertain entries, defers
+queued removals and exits nonzero for incomplete work. If the unreadable file
+is `pkgbase`, any selected kernel could share that identity, so the build
+stops. A reset, first installation, fresh menu or snapshot reconciliation
+requires a complete inventory.
+
+Check the reported paths and repair the affected kernel packages. Retry the
+original command. With `--json`, partial updates and their previews include
+the affected paths and known kernel identities under `result.discovery_issues`.
+A targeted `rebuild` can proceed independently when its identity is unambiguous.
+
+Before pacman removes a kernel, the hook records its package base even if
+another kernel has broken metadata. An unresolved requested identity stops
+the transaction. Removing queued entries from the menu requires a complete
+inventory. If that check fails, both `rebuild` and its preview report partial
+completion and the queue stays intact for retry.
+
 For a partial build, check which previous entries Bootsmith retained and use
 the suggested `rebuild` command for each failed kernel. Retry commands include
 the original deployment overrides. If firmware registration is also pending,
@@ -359,6 +378,20 @@ removes its leftover `before-repair.digest` receipt when valid and unreferenced.
 Bootsmith preserves pinned generations and files used by retained menus.
 It leaves settings, loader installation, enrollment, and replacement recovery
 files in place. Cleanup reports the logical size of the selected files in bytes.
+
+Bootsmith reserves `.bootsmith-work/<machine-id>/` inside the configured
+producer store for disposable builds and staging. Keep the store writable
+only by trusted producers. Keep personal files outside the reserved workspace.
+Cleanup verifies the ownership marker and requires exclusive access to the
+store. It leaves other machines' workspaces and lookalike temporary directories
+at the store root alone.
+
+After an interrupted update, a generator may still be running. Wait for it
+to exit and retry `cleanup --all` in the same process namespace. If Bootsmith
+cannot verify that the generator stopped, it keeps the allocation and reports
+the path. If workspace ownership is missing or inconsistent, inspect the
+directory and move it aside once idle. The next update initializes a new
+workspace. Unmarked initialization leftovers are preserved.
 
 If cleanup fails after a reset, the new menu remains published. Resolve the
 reported problem and retry `cleanup --all` with the same settings.

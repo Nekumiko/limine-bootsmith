@@ -1016,7 +1016,7 @@ mod tests {
         let result = run_hook(
             &lock,
             HookRequest {
-                inventory: &KernelInventory::default(),
+                inventory: &KernelInventory::authoritative([]).unwrap(),
                 targets: HookTargets {
                     request: RebuildRequest::All,
                     unavailable: BTreeSet::new(),
@@ -1302,7 +1302,7 @@ mod tests {
             EntryTitle::new("Other operating systems").unwrap(),
         )
         .unwrap();
-        let manifest = ProducerStore::new(&temp.path().join("kernels"))
+        let manifest = ProducerStore::open(&temp.path().join("kernels"), group.machine())
             .unwrap()
             .persist(&group, &entries, &[])
             .unwrap();

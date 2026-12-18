@@ -11,7 +11,8 @@ use serde::{Deserialize, Serialize};
 
 use crate::config::semantic::{Architecture, CommandLine};
 use crate::managed::{BootVariant, KernelId, KernelKey};
-use crate::mkinitcpio::{BuildOutput, BuildRequest, BuildRunner, KernelOutput};
+mod runner;
+pub use runner::*;
 
 /// An installed kernel, independent of the host's package manager.
 #[derive(Clone, Debug)]
@@ -27,6 +28,7 @@ pub struct BuildJob<'a> {
     pub variant: BootVariant,
     pub output: &'a KernelOutput,
     pub early_initrds: &'a [PathBuf],
+    pub workspace: &'a Path,
     pub destination: &'a Path,
     pub cpu: Option<Architecture>,
     pub command_line: Option<&'a CommandLine>,
@@ -85,6 +87,7 @@ impl BuildJob<'_> {
             output,
             kernel_image: &self.kernel.image,
             early_initrds: self.early_initrds,
+            workspace: self.workspace,
             destination: self.destination,
             cpu: self.cpu,
             command_line,
@@ -637,6 +640,7 @@ mod tests {
         let jobs: Vec<_> = images
             .iter()
             .map(|destination| BuildJob {
+                workspace: temp.path(),
                 kernel: &kernel,
                 variant: BootVariant::Normal,
                 output: &KernelOutput::Linux,
@@ -724,6 +728,7 @@ mod tests {
             ..kernel.clone()
         });
         let jobs = std::array::from_fn::<_, 3, _>(|index| BuildJob {
+            workspace: temp.path(),
             kernel: &kernels[index],
             variant: BootVariant::Normal,
             output: &KernelOutput::Linux,
@@ -744,6 +749,7 @@ mod tests {
         assert_eq!(results[2].as_ref().unwrap().kernel.id.as_str(), "three");
         let duplicated = paths[1].as_path();
         let duplicates = [0, 1].map(|index| BuildJob {
+            workspace: temp.path(),
             kernel: &kernels[index],
             variant: BootVariant::Normal,
             output: &KernelOutput::Linux,

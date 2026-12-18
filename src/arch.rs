@@ -6,7 +6,7 @@ use std::fmt;
 use std::fs;
 use std::io::{self, BufRead};
 use std::path::{Component, Path, PathBuf};
-use std::process::Command;
+
 use std::str::FromStr;
 
 use thiserror::Error;
@@ -14,6 +14,9 @@ use thiserror::Error;
 use crate::build::{
     BuildArtifacts, BuildJob, CompletedBuild, KernelInstance, KernelRules,
     run_jobs_with_pending_storage,
+};
+pub use crate::build::{
+    BuildOutput, BuildRequest, BuildRunner, EmbeddedCommandLine, KernelOutput, UkiOptions,
 };
 use crate::config::semantic::{
     CommandLine, DefaultEntry, DefaultPolicy, EntryKind, EntryRef, FileRole, ValueError,
@@ -32,10 +35,7 @@ use crate::manifest::{
     ManifestError, ManifestPublication, ProducedBoot, ProducedEntry, ProducedInitrd, ProducerStore,
     plan_manifests_for_update,
 };
-pub use crate::mkinitcpio::{
-    BuildOutput, BuildRequest, BuildRunner, EmbeddedCommandLine, KernelOutput, Mkinitcpio,
-    UkiOptions,
-};
+pub use crate::mkinitcpio::Mkinitcpio;
 
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct Pkgbase(String);
@@ -121,107 +121,11 @@ impl InstalledKernel {
     }
 }
 
-#[derive(Debug, Default)]
-pub struct KernelInventory(BTreeMap<String, InstalledKernel>);
-
-impl KernelInventory {
-    pub fn new(kernels: impl IntoIterator<Item = InstalledKernel>) -> Result<Self, HookError> {
-        let mut inventory = Self::default();
-        for kernel in kernels {
-            let version = kernel.version.clone();
-            if inventory.0.insert(version.clone(), kernel).is_some() {
-                return Err(HookError::InvalidTarget(version));
-            }
-        }
-        Ok(inventory)
-    }
-
-    pub fn discover(modules: &Path) -> Result<Self, HookError> {
-        Self::scan(modules, |_| Ok(Some(None)))
-    }
-
-    pub fn pacman(modules: &Path) -> Result<Self, HookError> {
-        let output = Command::new("pacman").arg("-Ql").output()?;
-        if !output.status.success() {
-            return Err(io::Error::other(format!(
-                "pacman could not scan installed file ownership: {}",
-                String::from_utf8_lossy(&output.stderr).trim()
-            ))
-            .into());
-        }
-        let modules = modules.canonicalize()?;
-        let mut owners = BTreeMap::<PathBuf, Pkgbase>::new();
-        let output = String::from_utf8_lossy(&output.stdout);
-        for line in output.lines() {
-            let Some((package, path)) = line.split_once(' ') else {
-                continue;
-            };
-            let path = Path::new(path);
-            if path.starts_with(&modules)
-                && matches!(
-                    path.file_name().and_then(|name| name.to_str()),
-                    Some("pkgbase" | "modules.builtin" | "vmlinuz")
-                )
-            {
-                let owner = package.parse()?;
-                if owners.insert(path.into(), owner).is_some() {
-                    return Err(io::Error::other(format!(
-                        "multiple installed packages own {}",
-                        path.display()
-                    ))
-                    .into());
-                }
-            }
-        }
-        Self::scan(&modules, |directory| {
-            Ok(["pkgbase", "modules.builtin", "vmlinuz"]
-                .iter()
-                .find_map(|name| owners.get(&directory.join(name)))
-                .cloned()
-                .map(Some))
-        })
-    }
-
-    fn scan(
-        modules: &Path,
-        mut ownership: impl FnMut(&Path) -> Result<Option<Option<Pkgbase>>, HookError>,
-    ) -> Result<Self, HookError> {
-        let mut kernels = Vec::new();
-        for entry in fs::read_dir(modules)? {
-            let entry = entry?;
-            if !entry.file_type()?.is_dir() {
-                continue;
-            }
-            let directory = entry.path();
-            let pkgbase = directory.join("pkgbase");
-            if !pkgbase.is_file()
-                || (!directory.join("modules.builtin").is_file()
-                    && !directory.join("vmlinuz").is_file())
-            {
-                continue;
-            }
-            let Some(owner) = ownership(&directory)? else {
-                continue;
-            };
-            let version = entry
-                .file_name()
-                .into_string()
-                .map_err(|value| io::Error::other(format!("invalid kernel directory {value:?}")))?;
-            let mut kernel = InstalledKernel::new(
-                &version,
-                fs::read_to_string(pkgbase)?.trim().parse()?,
-                directory,
-            )?;
-            kernel.owner = owner;
-            kernels.push(kernel);
-        }
-        Self::new(kernels)
-    }
-
-    pub fn kernels(&self) -> impl Iterator<Item = &InstalledKernel> {
-        self.0.values()
-    }
-}
+mod inventory;
+pub use inventory::{CompleteInventory, DiscoveryIssue, KernelInventory};
+mod selection;
+pub use selection::KernelBuildPlan;
+mod reconciliation;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[non_exhaustive]
@@ -261,23 +165,18 @@ pub fn read_targets(
         }
         match target(text)? {
             Target::Kernel(version) => {
-                if inventory.0.contains_key(version) {
+                if inventory.base_for_version(version).is_some() {
                     selected.insert(version.to_owned());
                 } else {
                     unavailable.insert(version.to_owned());
                 }
             }
             Target::Package(package) => {
-                let kernels: Vec<_> = inventory
-                    .kernels()
-                    .filter(|kernel| {
-                        kernel.pkgbase() == &package || kernel.owner.as_ref() == Some(&package)
-                    })
-                    .collect();
-                if kernels.is_empty() {
+                let mut members = inventory.package_members(&package).peekable();
+                if members.peek().is_none() {
                     all = true;
                 }
-                selected.extend(kernels.into_iter().map(|kernel| kernel.version.clone()));
+                selected.extend(members.map(|(version, _)| version.to_owned()));
             }
             Target::Shared => all = true,
         }
@@ -342,6 +241,7 @@ pub fn record_removals(
     inventory: &KernelInventory,
 ) -> Result<BTreeSet<Pkgbase>, HookError> {
     let mut queue = read_queue(lock, machine)?;
+    let mut unresolved = BTreeSet::new();
     for line in input.lines() {
         let line = line?;
         if line.trim().is_empty() {
@@ -349,24 +249,43 @@ pub fn record_removals(
         }
         match target(line.trim())? {
             Target::Kernel(version) => {
-                if let Some(kernel) = inventory.0.get(version) {
-                    queue.insert(kernel.base.clone());
+                if let Some(base) = inventory.base_for_version(version) {
+                    queue.insert(base.clone());
+                } else {
+                    let issue = inventory
+                        .issues()
+                        .iter()
+                        .find(|issue| issue.version.as_deref() == Some(version));
+                    unresolved.insert(issue.map(ToString::to_string).unwrap_or_else(|| {
+                        format!("cannot identify the package base for kernel {version}")
+                    }));
                 }
             }
             Target::Package(package) => {
+                unresolved.extend(
+                    inventory
+                        .issues()
+                        .iter()
+                        .filter(|issue| {
+                            issue.owner.as_ref() == Some(&package) && issue.base.is_none()
+                        })
+                        .map(ToString::to_string),
+                );
                 queue.extend(
                     inventory
-                        .kernels()
-                        .filter(|kernel| {
-                            kernel.base == package || kernel.owner.as_ref() == Some(&package)
-                        })
-                        .map(|kernel| kernel.base.clone()),
+                        .package_members(&package)
+                        .map(|(_, base)| base.clone()),
                 );
             }
             Target::Shared => {}
         }
     }
     write_queue(lock, machine, &queue)?;
+    if !unresolved.is_empty() {
+        return Err(HookError::IncompleteInventory(
+            unresolved.into_iter().collect::<Vec<_>>().join("; "),
+        ));
+    }
     Ok(queue)
 }
 
@@ -382,8 +301,23 @@ fn queue_bytes(queue: &BTreeSet<Pkgbase>) -> String {
     queue.iter().map(|base| format!("{base}\n")).collect()
 }
 
+fn queue_key(machine: MachineId) -> String {
+    format!("removals-{machine}")
+}
+
+/// Read the same queue as the hook without taking the writer lock or recovering state.
+pub fn preview_removals(
+    boot: &Path,
+    config: &Path,
+    expected: Option<&crate::deployment::EspIdentity>,
+    machine: MachineId,
+) -> Result<BTreeSet<Pkgbase>, HookError> {
+    let bytes = crate::deployment::preview_state(boot, config, expected, &queue_key(machine))?;
+    Ok(parse_queue(bytes.as_deref().unwrap_or_default())?)
+}
+
 fn read_queue(lock: &LockedConfig, machine: MachineId) -> Result<BTreeSet<Pkgbase>, HookError> {
-    let bytes = lock.read_state(&format!("removals-{machine}"))?;
+    let bytes = lock.read_state(&queue_key(machine))?;
     Ok(parse_queue(bytes.as_deref().unwrap_or_default())?)
 }
 
@@ -394,7 +328,7 @@ fn write_queue(
 ) -> Result<(), PublishError> {
     let data = queue_bytes(queue);
     lock.write_state(
-        &format!("removals-{machine}"),
+        &queue_key(machine),
         (!data.is_empty()).then_some(data.as_bytes()),
     )
 }
@@ -563,12 +497,7 @@ impl HookOptions {
     }
 }
 
-#[derive(Debug, Clone)]
-pub struct AdditionalEntries {
-    pub group: ManagedGroup,
-    pub entries: Vec<ProducedEntry>,
-    pub removals: Vec<KernelKey>,
-}
+pub use crate::manifest::AdditionalEntries;
 
 #[derive(Debug)]
 pub struct KernelFailure {
@@ -586,6 +515,7 @@ pub struct HookResult {
     pub warnings: Vec<String>,
     pub failures: Vec<KernelFailure>,
     pub unavailable: BTreeSet<String>,
+    pub discovery_issues: Vec<DiscoveryIssue>,
     pub summary: MenuUpdateSummary,
     pub publication: PublishReport,
     pub recovery: Option<PublishReport>,
@@ -628,10 +558,10 @@ pub enum HookError {
     MixedRebuildCpu,
     #[error("a UKI rebuild requires the same EFI loader architecture for all targets")]
     MixedUkiLoader,
-    #[error("the hook producer store must be outside the configured boot volume: {0}")]
-    ProducerOnBootVolume(PathBuf),
     #[error("invalid libalpm target or kernel version {0}")]
     InvalidTarget(String),
+    #[error("incomplete kernel inventory: {0}. Repair the affected kernel files and retry")]
+    IncompleteInventory(String),
     #[error("multiple installed kernel versions have the same pkgbase")]
     DuplicatePkgbase,
     #[error("could not build the {variant} output: {error}")]
@@ -754,20 +684,21 @@ fn run_hook_impl(
         retention,
         producer_directory,
     } = request;
-    let selected: Vec<_> = inventory
-        .kernels()
-        .filter(|kernel| targets.request.selects(kernel))
-        .collect();
-    if !selected.is_empty() {
-        options.validate_build_scope(deployment.context.scope)?;
-    }
-    let names = if runners.is_empty() && selected.is_empty() {
+    let names = if runners.is_empty() && !inventory.kernels().any(|k| targets.request.selects(k)) {
         Vec::new()
     } else {
         generator_names(runners, options)?
     };
+    let mut selection = KernelBuildPlan::new(
+        inventory,
+        &targets.request,
+        options,
+        deployment.context.scope,
+        &names,
+    )?;
+
     let snapshot = matches!(targets.request, RebuildRequest::Snapshot);
-    let track_generator = options.track_generator || names.len() > 1;
+    let track_generator = selection.track_generator;
     let mut menu_policy = options.menu_update.clone();
     if track_generator && menu_policy.generator_order.is_empty() {
         menu_policy.generator_order = names.iter().map(|name| (*name).to_owned()).collect();
@@ -785,7 +716,11 @@ fn run_hook_impl(
         deployment.mode,
         crate::deployment::PublicationMode::Install(_)
     );
-    if ((snapshot || installing) && selected.is_empty())
+    if snapshot || fresh || installing {
+        inventory.complete()?;
+        selection.require_unique()?;
+    }
+    if ((snapshot || installing) && selection.units.is_empty())
         || ((snapshot || fresh || installing) && !targets.unavailable.is_empty())
     {
         return Err(io::Error::other("no complete installed kernel inventory").into());
@@ -803,172 +738,44 @@ fn run_hook_impl(
     } else {
         read_queue(lock, machine)?
     };
-    let mut counts = BTreeMap::new();
-    for kernel in inventory.kernels() {
-        *counts.entry(kernel.base.clone()).or_insert(0_u32) += 1;
-    }
-    let mut installed: Vec<_> = counts
-        .keys()
+    let installed: Vec<_> = inventory
+        .kernels()
+        .filter(|_| !track_generator)
+        .map(InstalledKernel::pkgbase)
         .flat_map(|base| {
             [BootVariant::Normal, BootVariant::Fallback]
                 .map(|variant| (machine, KernelKey::new(base.kernel_id(), variant)))
         })
         .collect();
-    let mut previous = BTreeMap::<KernelId, BTreeSet<KernelKey>>::new();
-    if track_generator {
-        installed.clear();
-    }
-    if track_generator || snapshot {
-        for &target in context.scope.targets() {
-            let view = current.semantic(target).map_err(io::Error::other)?;
-            for root in view.roots() {
-                if EntryMetadata::read(root)?.machine_id != Some(machine) {
-                    continue;
-                }
-                for entry in root.children() {
-                    if let Some(key) = EntryMetadata::read(entry)?.kernel
-                        && (!snapshot || snapshot_kernel(&key, entry.kind()))
-                    {
-                        previous
-                            .entry(key.kernel().clone())
-                            .or_default()
-                            .insert(key);
-                    }
-                }
-            }
-        }
-    }
-    let eligible: Vec<_> = queued
-        .iter()
-        .filter(|base| !counts.contains_key(*base))
-        .cloned()
-        .collect();
-    let mut order: BTreeMap<_, _> = selected
-        .iter()
-        .map(|kernel| {
-            let configured = options.generator_order(&kernel.base);
-            let names = if configured.is_empty() {
-                names.clone()
-            } else {
-                configured.iter().map(String::as_str).collect()
-            };
-            (&kernel.base, names)
-        })
-        .collect();
-    if !targets.unavailable.is_empty() {
-        order.retain(|base, names| {
-            previous
-                .get(&base.kernel_id())
-                .into_iter()
-                .flatten()
-                .all(|key| {
-                    key.generator()
-                        .is_none_or(|generator| names.contains(&generator))
-                })
-        });
-    }
-    for base in order.keys().filter(|_| track_generator) {
-        for key in previous.get(&base.kernel_id()).into_iter().flatten() {
-            if key.generator().is_none() {
-                return Err(io::Error::other(format!(
-                    "managed entry for {} lacks generator metadata. Review the menu before running reset",
-                    key.kernel()
-                )).into());
-            }
-        }
-    }
+
+    let previous = selection.check_menu(&current, context.scope, &targets.unavailable)?;
+    let eligible = inventory
+        .complete()
+        .map(|complete| reconciliation::queued_removals(complete, &queued))
+        .unwrap_or_default();
     let mut build_options;
-    let (options, mut warnings) = if order.keys().any(|base| counts[*base] == 1) {
+    let (options, mut warnings) = if selection.has_builds() {
         build_options = options.clone();
         let warnings = prepare_build(&mut build_options)?;
         (&build_options, warnings)
     } else {
         (options, Vec::new())
     };
-    let store_path = prospective_path(producer_directory)?;
-    if lock.contains_staging_path(&store_path)? {
-        return Err(HookError::ProducerOnBootVolume(store_path));
-    }
-    let store = ProducerStore::new(&store_path)?;
-    if lock.contains_staging_path(store.directory())? {
-        return Err(HookError::ProducerOnBootVolume(store.directory().into()));
-    }
-    let mut failures = Vec::new();
+    let store = ProducerStore::open_for_update(lock, producer_directory, machine)?;
+    let BuildResults {
+        mut failures,
+        ready,
+        staged,
+    } = execute_builds(
+        lock.boot_directory(),
+        &store,
+        &selection,
+        options,
+        context,
+        runners,
+        &names,
+    );
     let mut manifests = Vec::new();
-
-    let mut ready = BTreeMap::<&Pkgbase, Vec<(KernelKey, ProducedEntry)>>::new();
-    let mut pending_copies = 0u64;
-    let mut staged = Vec::new();
-
-    let cpu = context.scope.targets().first().map(|target| target.cpu());
-    for (runner, generator) in runners.iter_mut().zip(&names) {
-        let mut builds = Vec::new();
-        for &kernel in &selected {
-            if !order
-                .get(&kernel.base)
-                .is_some_and(|names| names.contains(generator))
-            {
-                continue;
-            }
-            let result = if counts[&kernel.base] > 1 {
-                Err(HookError::DuplicatePkgbase)
-            } else {
-                PreparedKernel::new(lock.boot_directory(), kernel, options, generator, &store)
-            };
-            match result {
-                Ok(build) => builds.push((kernel, build)),
-                Err(error) => {
-                    failures.push(KernelFailure {
-                        retained_entry: false,
-                        generator,
-                        pkgbase: kernel.base.clone(),
-                        version: kernel.version.clone(),
-                        error,
-                    });
-                }
-            }
-        }
-        let jobs: Vec<_> = builds
-            .iter()
-            .flat_map(|(_, build)| build.jobs(cpu))
-            .collect();
-        let mut results = run_jobs_with_pending_storage(
-            &jobs,
-            *runner,
-            store.directory(),
-            options.jobs,
-            pending_copies,
-        )
-        .into_iter();
-        for (kernel, build) in &builds {
-            let result = build.collect(
-                &BuildCollection {
-                    context,
-                    options,
-                    track_generator,
-                    show_generator: order[&kernel.base].len() > 1,
-                },
-                results.by_ref().take(build.variants.len()),
-            );
-            match result {
-                Ok((entries, storage)) => {
-                    ready.entry(&kernel.base).or_default().extend(entries);
-                    pending_copies = pending_copies.saturating_add(storage);
-                }
-                Err(error) => {
-                    failures.push(KernelFailure {
-                        retained_entry: false,
-                        generator,
-                        pkgbase: kernel.base.clone(),
-                        version: kernel.version.clone(),
-                        error,
-                    });
-                }
-            }
-        }
-
-        staged.extend(builds);
-    }
     let built = ready.values().map(Vec::len).sum();
     if (fresh || installing)
         && let Some(failure) = failures.first()
@@ -990,12 +797,8 @@ fn run_hook_impl(
             if targets.unavailable.is_empty() {
                 // Retire disabled entries only after the full selection succeeds.
                 let complete = !failures.iter().any(|failure| &failure.pkgbase == base);
-                for old in previous.get(&id).into_iter().flatten() {
-                    if !keys.contains(old)
-                        && (complete || keys.iter().any(|key| key.generator() == old.generator()))
-                    {
-                        removals.insert(old.clone());
-                    }
+                if let Some(old) = previous.get(&id) {
+                    removals = reconciliation::retired_variants(old, &keys, complete);
                 }
             }
         } else if !options.fallback.enabled(base) {
@@ -1023,12 +826,7 @@ fn run_hook_impl(
             ))
             .into());
         }
-        let absent = previous
-            .iter()
-            .filter(|(id, _)| !counts.keys().any(|base| base.kernel_id() == **id))
-            .flat_map(|(_, keys)| keys.iter())
-            .cloned()
-            .collect::<BTreeSet<_>>();
+        let absent = reconciliation::snapshot_removals(inventory.complete()?, &previous);
         if !absent.is_empty() {
             snapshot_removed.extend(absent.iter().map(KernelKey::menu_id));
             manifests.push(store.persist(
@@ -1073,16 +871,14 @@ fn run_hook_impl(
         }
         manifests.push(store.persist(&options.group, &[], &removals)?);
     }
-    for batch in &options.additional_entries {
-        if !batch.entries.is_empty() || !batch.removals.is_empty() {
-            manifests.push(store.persist(&batch.group, &batch.entries, &batch.removals)?);
-        }
-    }
     let mut plan = plan_manifests_for_update(
         lock,
         &current,
         context.scope,
-        &manifests,
+        crate::manifest::UpdateInputs {
+            paths: &manifests,
+            discovered: &options.additional_entries,
+        },
         &menu_policy,
         &installed,
         prepared.as_ref().map_or(&[], |hook| hook.reserved),
@@ -1204,6 +1000,7 @@ fn run_hook_impl(
         warnings,
         failures,
         unavailable: targets.unavailable,
+        discovery_issues: selection.discovery_issues(&queued),
         summary,
         publication: published.report,
         recovery,
@@ -1481,29 +1278,105 @@ fn generator_names(
     Ok(names)
 }
 
-fn prospective_path(path: &Path) -> io::Result<PathBuf> {
-    let path = std::path::absolute(path)?;
-    for ancestor in path.ancestors() {
-        match ancestor.canonicalize() {
-            Ok(base) => {
-                let remainder = path.strip_prefix(ancestor).expect("ancestor prefix");
-                if remainder
-                    .components()
-                    .all(|part| matches!(part, Component::Normal(_)))
-                {
-                    return Ok(base.join(remainder));
-                }
-                break;
-            }
-            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
-            Err(error) => return Err(error),
-        }
-    }
-    Err(io::Error::other("cannot resolve the producer store"))
+struct BuildResults<'inventory, 'store> {
+    failures: Vec<KernelFailure>,
+    ready: BTreeMap<&'inventory Pkgbase, Vec<(KernelKey, ProducedEntry)>>,
+    // The produced entries borrow these files until their manifests are persisted.
+    staged: Vec<PreparedKernel<'store>>,
 }
 
-struct PreparedKernel {
-    _directory: tempfile::TempDir,
+fn execute_builds<'inventory, 'store>(
+    boot: &Path,
+    store: &'store ProducerStore,
+    selection: &KernelBuildPlan<'inventory>,
+    options: &HookOptions,
+    context: DeploymentContext<'_>,
+    runners: &mut [&mut dyn BuildRunner],
+    names: &[&'static str],
+) -> BuildResults<'inventory, 'store> {
+    let mut failures = Vec::new();
+
+    let mut ready = BTreeMap::<&Pkgbase, Vec<(KernelKey, ProducedEntry)>>::new();
+    let mut pending_copies = 0u64;
+    let mut staged = Vec::new();
+
+    let cpu = context.scope.targets().first().map(|target| target.cpu());
+    for (runner, generator) in runners.iter_mut().zip(names) {
+        let mut builds = Vec::new();
+        for unit in &selection.units {
+            let kernel = unit.kernel;
+            if !unit.generators.iter().any(|name| name == generator) {
+                continue;
+            }
+            let result = if unit.duplicate {
+                Err(HookError::DuplicatePkgbase)
+            } else {
+                PreparedKernel::new(boot, kernel, options, generator, store, &unit.variants)
+            };
+            match result {
+                Ok(build) => builds.push((unit, build)),
+                Err(error) => {
+                    failures.push(KernelFailure {
+                        retained_entry: false,
+                        generator,
+                        pkgbase: kernel.base.clone(),
+                        version: kernel.version.clone(),
+                        error,
+                    });
+                }
+            }
+        }
+        let jobs: Vec<_> = builds
+            .iter()
+            .flat_map(|(_, build)| build.jobs(cpu))
+            .collect();
+        let mut results = run_jobs_with_pending_storage(
+            &jobs,
+            *runner,
+            store.directory(),
+            options.jobs,
+            pending_copies,
+        )
+        .into_iter();
+        for (unit, build) in &builds {
+            let kernel = unit.kernel;
+            let result = build.collect(
+                &BuildCollection {
+                    context,
+                    options,
+                    track_generator: selection.track_generator,
+                    show_generator: unit.generators.len() > 1,
+                },
+                results.by_ref().take(build.variants.len()),
+            );
+            match result {
+                Ok((entries, storage)) => {
+                    ready.entry(&kernel.base).or_default().extend(entries);
+                    pending_copies = pending_copies.saturating_add(storage);
+                }
+                Err(error) => {
+                    failures.push(KernelFailure {
+                        retained_entry: false,
+                        generator,
+                        pkgbase: kernel.base.clone(),
+                        version: kernel.version.clone(),
+                        error,
+                    });
+                }
+            }
+        }
+
+        staged.extend(builds.into_iter().map(|(_, build)| build));
+    }
+    BuildResults {
+        failures,
+        ready,
+        staged,
+    }
+}
+
+struct PreparedKernel<'store> {
+    _directory: crate::manifest::BuildDirectory<'store>,
     kernel: KernelInstance,
     title: String,
     variants: Vec<PreparedVariant>,
@@ -1515,6 +1388,7 @@ struct PreparedVariant {
     output: KernelOutput,
     command_line: Option<CommandLine>,
     early_initrds: Vec<PathBuf>,
+    workspace: PathBuf,
     destination: PathBuf,
 }
 
@@ -1525,32 +1399,36 @@ struct BuildCollection<'a> {
     show_generator: bool,
 }
 
-impl PreparedKernel {
+impl<'store> PreparedKernel<'store> {
     fn new(
         boot: &Path,
         kernel: &InstalledKernel,
         options: &HookOptions,
         generator: &str,
-        store: &ProducerStore,
+        store: &'store ProducerStore,
+        planned_variants: &[BootVariant],
     ) -> Result<Self, HookError> {
         let directory = store.build_directory()?;
         let image = directory.path().join("vmlinuz");
         fs::copy(kernel.vmlinuz(), &image)?;
         let id = kernel.base.kernel_id();
         let mut variants = Vec::new();
-        for variant in options.variants(&kernel.base) {
+        for &variant in planned_variants {
             let (command_line, early_initrds) =
                 options.build_inputs(boot, &kernel.base, generator, variant)?;
             let mut output = options.output.clone();
             if let KernelOutput::Uki(uki) = &mut output {
                 uki.command_line = EmbeddedCommandLine::Disabled;
             }
+            let workspace = directory.path().join(variant.to_string());
+            fs::create_dir(&workspace)?;
             variants.push(PreparedVariant {
                 variant,
                 output,
                 command_line,
                 early_initrds,
-                destination: directory.path().join(format!("{variant}-output")),
+                destination: workspace.join("output"),
+                workspace,
             });
         }
         Ok(Self {
@@ -1576,6 +1454,7 @@ impl PreparedKernel {
             variant: variant.variant,
             output: &variant.output,
             early_initrds: &variant.early_initrds,
+            workspace: &variant.workspace,
             destination: &variant.destination,
             command_line: variant.command_line.as_ref(),
             cpu,

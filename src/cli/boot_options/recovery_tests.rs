@@ -267,7 +267,7 @@ fn signed_refresh_publishes_one_recovery_entry_by_package_reference() {
     let store = fixture.temp.path().join("producer");
     let lock = LockedConfig::acquire(&fixture.boot, &config).unwrap();
     let retention = RetentionPolicy::new(1, 1);
-    let inventory = KernelInventory::default();
+    let inventory = KernelInventory::authoritative([]).unwrap();
     let publish = |hook: &HookOptions| {
         let mut signer = Enroll;
         run_hook(
@@ -353,14 +353,12 @@ fn signed_refresh_publishes_one_recovery_entry_by_package_reference() {
         };
         assert_eq!(&fs::read(root.join(ADDON)).unwrap(), expected);
     }
-    for generation in fs::read_dir(&store).unwrap().flatten() {
-        let files = fs::read_dir(generation.path())
-            .unwrap()
-            .collect::<Result<Vec<_>, _>>()
-            .unwrap();
-        assert_eq!(files.len(), 1, "{:?}", generation.path());
-        assert_eq!(files[0].file_name(), "entries.toml");
-    }
+    // Package references are planned directly and leave no stored generation.
+    let contents = fs::read_dir(&store)
+        .unwrap()
+        .map(|e| e.unwrap().file_name())
+        .collect::<Vec<_>>();
+    assert_eq!(contents, [".bootsmith-work"]);
 }
 
 #[test]

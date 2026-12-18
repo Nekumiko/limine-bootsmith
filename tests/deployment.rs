@@ -2650,6 +2650,38 @@ fn a_covering_bind_mount_cannot_receive_deployment_writes() {
     );
     unmount(&test.esp);
     assert_eq!(lock.read().unwrap().to_string(), before.to_string());
+    let store = test._temp.path().join("store");
+    let producer = limine_bootsmith::manifest::ProducerStore::open(&store, machine()).unwrap();
+    let scratch = store
+        .join(".bootsmith-work")
+        .join(MACHINE)
+        .join("build-mounted");
+    fs::create_dir(&scratch).unwrap();
+    drop(producer);
+    let scope = ValidationScope::Single(UEFI);
+    let resolver = disk(&test.esp, scope.targets());
+    let context = DeploymentContext {
+        scope: &scope,
+        resolver: &resolver,
+    };
+    let mut policy = RetentionPolicy::new(1, 1);
+    policy.prune_all(store, machine());
+    mount(&scratch);
+    let report = lock
+        .prune(context, &policy, false, &mut NoObserver)
+        .unwrap();
+    assert!(
+        report
+            .blockers
+            .iter()
+            .any(|message| message.contains("unverified workspace")),
+        "{report:?}"
+    );
+    assert!(covering.join("limine.conf").exists());
+    unmount(&scratch);
+    lock.prune(context, &policy, false, &mut NoObserver)
+        .unwrap();
+    assert!(!scratch.exists());
 }
 
 #[test]
@@ -3837,4 +3869,148 @@ fn hook_reserves_early_initrds_against_disk_and_staged_settings_files() {
         );
         assert_eq!(fs::read(short).unwrap(), b"29544");
     }
+}
+
+#[test]
+fn incomplete_inventory_defers_removals_and_rejects_complete_menu_operations() {
+    use std::os::unix::fs::symlink;
+    let test = TestEsp::new();
+    test.install("6.1", "linux");
+    test.install("6.2", "linux-old");
+    let lock = test.lock();
+    let scope = ValidationScope::Single(UEFI);
+    let resolver = disk(&test.esp, scope.targets());
+    let store = test._temp.path().join("producer");
+    let context = DeploymentContext {
+        scope: &scope,
+        resolver: &resolver,
+    };
+    let run = |inventory: &KernelInventory, request, mode, runner: &mut FakeBuilder| {
+        run_hook(
+            &lock,
+            HookRequest {
+                inventory,
+                targets: HookTargets {
+                    request,
+                    unavailable: BTreeSet::new(),
+                },
+                options: &HookOptions::new(group()),
+                deployment: ManifestPublication {
+                    context,
+                    mode,
+                    minimum_free_bytes: 1,
+                },
+                retention: &RetentionPolicy::new(1, 1),
+                producer_directory: &store,
+            },
+            runner,
+            &mut NoObserver,
+        )
+    };
+    let inventory = KernelInventory::discover(&test.modules).unwrap();
+    run(
+        &inventory,
+        RebuildRequest::All,
+        PublicationMode::Plain,
+        &mut FakeBuilder::default(),
+    )
+    .unwrap();
+    let original = fs::read(&test.config).unwrap();
+    record_removals(
+        &lock,
+        machine(),
+        Cursor::new("usr/lib/modules/6.2/pkgbase"),
+        &inventory,
+    )
+    .unwrap();
+    fs::remove_dir_all(test.modules.join("6.2")).unwrap();
+    test.install("6.3", "linux-zen");
+    let broken = test.modules.join("6.3/modules.builtin");
+    fs::remove_file(&broken).unwrap();
+    symlink("modules.builtin", &broken).unwrap();
+    let partial = KernelInventory::discover(&test.modules).unwrap();
+    // A broken payload does not prevent capturing an established identity.
+    let captured = record_removals(
+        &lock,
+        machine(),
+        Cursor::new("usr/lib/modules/6.3/pkgbase"),
+        &partial,
+    )
+    .unwrap();
+    assert!(captured.contains(&"linux-zen".parse().unwrap()));
+    let mut runner = FakeBuilder::default();
+    let binary = test.esp.join("loader.efi");
+    let install = PublicationMode::Install(Installation {
+        replacement: None,
+        source: &binary,
+        binary: &binary,
+        runner: None,
+    });
+    for (request, mode) in [
+        (RebuildRequest::All, install),
+        (RebuildRequest::Snapshot, PublicationMode::Plain),
+    ] {
+        assert!(matches!(
+            run(&partial, request, mode, &mut runner),
+            Err(HookError::IncompleteInventory(_))
+        ));
+        assert!(runner.built.is_empty());
+        assert_eq!(fs::read(&test.config).unwrap(), original);
+    }
+    let report = run(
+        &partial,
+        RebuildRequest::All,
+        PublicationMode::Plain,
+        &mut runner,
+    )
+    .unwrap();
+    assert_eq!(report.built, 1);
+    assert_eq!(report.discovery_issues.len(), 1);
+    assert!(
+        report
+            .retained_removals
+            .contains(&"linux-zen".parse().unwrap())
+    );
+    assert!(
+        report
+            .retained_removals
+            .contains(&"linux-old".parse().unwrap())
+    );
+    assert!(lock.read().unwrap().to_string().contains("linux-old"));
+    fs::remove_file(&broken).unwrap();
+    fs::remove_dir_all(test.modules.join("6.3")).unwrap();
+    let repaired = KernelInventory::discover(&test.modules).unwrap();
+    let report = run(
+        &repaired,
+        RebuildRequest::All,
+        PublicationMode::Plain,
+        &mut runner,
+    )
+    .unwrap();
+    assert!(report.retained_removals.is_empty());
+    assert!(!lock.read().unwrap().to_string().contains("linux-old"));
+}
+
+#[test]
+fn removal_capture_only_requires_requested_identities() {
+    use std::os::unix::fs::symlink;
+    let test = TestEsp::new();
+    let lock = test.lock();
+    test.install("6.1", "linux");
+    test.install("6.2", "linux-lts");
+    let broken = test.modules.join("6.2/pkgbase");
+    fs::remove_file(&broken).unwrap();
+    symlink("pkgbase", &broken).unwrap();
+    let inventory = KernelInventory::discover(&test.modules).unwrap();
+    let capture = |input: &str| record_removals(&lock, machine(), Cursor::new(input), &inventory);
+    assert_eq!(
+        capture("usr/lib/modules/6.1/vmlinuz").unwrap(),
+        BTreeSet::from(["linux".parse().unwrap()])
+    );
+    let error = capture("usr/lib/modules/6.2/vmlinuz").unwrap_err();
+    assert!(error.to_string().contains("6.2/pkgbase"), "{error}");
+    assert_eq!(
+        capture("linux").unwrap(),
+        BTreeSet::from(["linux".parse().unwrap()])
+    );
 }

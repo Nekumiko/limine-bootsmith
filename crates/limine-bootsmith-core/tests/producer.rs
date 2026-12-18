@@ -64,7 +64,7 @@ fn producer_replay_keeps_local_early_initrd_references_in_order() {
         },
     );
     let group = ManagedGroup::new(ARCH.parse().unwrap(), EntryTitle::new("Arch").unwrap()).unwrap();
-    let store = ProducerStore::new(&root.join("store")).unwrap();
+    let store = ProducerStore::open(&root.join("store"), ARCH.parse().unwrap()).unwrap();
     let manifest = store.persist(&group, &[entry], &[]).unwrap();
     let lock = LockedConfig::acquire(&boot, &config).unwrap();
     let before = lock.read().unwrap();
@@ -97,7 +97,7 @@ fn producer_import_replay_and_removal_share_the_same_compiler() {
     let target = "UEFI/x86-64/x86-64".parse::<BootTarget>().unwrap();
     let bios = "BIOS/x86-64/ia-32".parse::<BootTarget>().unwrap();
     let scope = ValidationScope::shared([target, bios]).unwrap();
-    let store = ProducerStore::new(&work.join("store")).unwrap();
+    let store = ProducerStore::open(&work.join("store"), ARCH.parse().unwrap()).unwrap();
     let group = ManagedGroup::new(ARCH.parse().unwrap(), EntryTitle::new("Arch").unwrap())
         .unwrap()
         .with_priority(75);
@@ -411,7 +411,7 @@ fn three_kernels_share_microcode_and_count_each_payload_once() {
     };
     let microcode = write(&root.join("amd-ucode.img"), &[5; 4096]);
     let group = ManagedGroup::new(ARCH.parse().unwrap(), EntryTitle::new("Test").unwrap()).unwrap();
-    let store = ProducerStore::new(&root.join("builds")).unwrap();
+    let store = ProducerStore::open(&root.join("builds"), ARCH.parse().unwrap()).unwrap();
     let mut entries = Vec::new();
     for (i, name) in ["linux", "linux-lts", "linux-custom"]
         .into_iter()
@@ -445,7 +445,10 @@ fn three_kernels_share_microcode_and_count_each_payload_once() {
         &lock,
         &before,
         &scope,
-        &manifests,
+        limine_bootsmith_core::manifest::UpdateInputs {
+            paths: &manifests,
+            discovered: &[],
+        },
         &MenuUpdatePolicy::default(),
         &[],
         &[],

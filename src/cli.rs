@@ -24,9 +24,9 @@ use std::process::ExitCode;
 use clap::Parser;
 use limine_bootsmith::{
     arch::{
-        HookCandidate, HookError, HookRequest, HookResult, HookTargets, KernelInventory, Pkgbase,
-        PreparedHook, RebuildRequest, read_targets, record_removals, run_hook_with_build_inputs,
-        validate_update_menu,
+        HookCandidate, HookError, HookRequest, HookResult, HookTargets, KernelBuildPlan,
+        KernelInventory, Pkgbase, PreparedHook, RebuildRequest, read_targets, record_removals,
+        run_hook_with_build_inputs, validate_update_menu,
     },
     config::{
         Document,
@@ -1146,23 +1146,21 @@ fn preview_update(
 ) -> Outcome<ResultOutput> {
     let hook = settings.hook.as_ref().expect("hook defaults");
     let inventory = KernelInventory::pacman(&hook.modules)?;
+    if settings.initial_installation {
+        inventory.complete()?;
+    }
     if settings.initial_installation && inventory.kernels().next().is_none() {
         return Err(io::Error::other("installation requires an installed Linux kernel").into());
     }
     let request = update_build_request(&inventory, package);
-    let selected: Vec<_> = inventory
-        .kernels()
-        .filter(|kernel| request.selects(kernel))
-        .collect();
-    let will_build = !selected.is_empty();
+    let selected = inventory.kernels().filter(|kernel| request.selects(kernel));
+
     let mut options = settings.hook_options(
         hook.machine()?,
         None,
-        selected.iter().map(|kernel| kernel.pkgbase()),
+        selected.map(|kernel| kernel.pkgbase()),
     )?;
-    if will_build {
-        options.validate_build_scope(deployment.context.scope)?;
-    }
+
     check_package(&inventory, package)?;
     let before = if source == MenuSource::Reset {
         require_no_pending_enrollment(Some(&settings.boot), &settings.config)?;
@@ -1180,6 +1178,9 @@ fn preview_update(
         }
     };
     let fresh = source == MenuSource::Reset || before.is_none();
+    if fresh {
+        inventory.complete()?;
+    }
     let empty = Document::parse(if fresh { "timeout: 5\n" } else { "" })?;
     let current = if fresh {
         &empty
@@ -1189,12 +1190,22 @@ fn preview_update(
     if !fresh {
         validate_source(current).map_err(update_config_error)?;
     }
+    let mut selection = KernelBuildPlan::new(
+        &inventory,
+        &request,
+        &options,
+        deployment.context.scope,
+        &[],
+    )?;
+    if fresh || settings.initial_installation {
+        selection.require_unique()?;
+    }
     let mut configured = BootFiles::new(
         settings.asset_location(deployment.context.scope, None),
         deployment.context,
         &settings.assets,
     );
-    if will_build {
+    if selection.has_builds() {
         settings.prepare_early_initrds(&mut options, &mut configured)?;
     }
     let body = settings.entries.render(&mut configured, false)?;
@@ -1213,16 +1224,34 @@ fn preview_update(
         &mut options,
     )?;
 
+    selection.check_menu(&current, deployment.context.scope, &BTreeSet::new())?;
+    let queued = limine_bootsmith::arch::preview_removals(
+        &settings.boot,
+        &settings.config,
+        settings.esp.as_ref(),
+        options.group.machine(),
+    )?;
+    let issues = selection.discovery_issues(&queued);
+    let mut blockers = Vec::new();
     let mut builds = Vec::new();
     let mut generators = Vec::new();
-    for kernel in selected {
-        for generator in options.generator_order(kernel.pkgbase()) {
-            if !generators.contains(generator) {
+    for unit in selection.units {
+        let kernel = unit.kernel;
+        if unit.duplicate {
+            blockers.push(format!(
+                "{}: {}",
+                kernel.pkgbase(),
+                HookError::DuplicatePkgbase
+            ));
+            continue;
+        }
+        for generator in unit.generators {
+            if !generators.contains(&generator) {
                 generators.push(generator.clone());
             }
-            for variant in options.variants(kernel.pkgbase()) {
+            for &variant in &unit.variants {
                 let (command_line, early_initrds) =
-                    options.build_inputs(&settings.boot, kernel.pkgbase(), generator, variant)?;
+                    options.build_inputs(&settings.boot, kernel.pkgbase(), &generator, variant)?;
                 builds.push(PlannedBuild {
                     kernel: kernel.pkgbase().to_string(),
                     version: kernel.version().into(),
@@ -1354,7 +1383,10 @@ fn preview_update(
     if let Some(priority) = register {
         output.preview_firmware(priority);
     }
+    output.partial = !blockers.is_empty() || !issues.is_empty();
+    warnings.extend(blockers);
     output.warnings = warnings;
+    report_discovery(&mut output, &issues);
     Ok(output)
 }
 
@@ -1450,6 +1482,7 @@ fn check_package(inventory: &KernelInventory, package: Option<&Pkgbase>) -> Outc
             .kernels()
             .any(|kernel| kernel.pkgbase() == package)
     {
+        inventory.complete()?;
         return Err(io::Error::other(format!("kernel package {package} is not installed")).into());
     }
     Ok(())
@@ -1737,6 +1770,9 @@ fn execute_hook(
         .ok_or_else(|| io::Error::other("the packaged hook requires a [hook] settings table"))?;
     let retention = settings.retention_for(&args.command)?;
     let inventory = KernelInventory::pacman(&hook.modules)?;
+    if installation || source == MenuSource::Reset {
+        inventory.complete()?;
+    }
     if installation && inventory.kernels().next().is_none() {
         return Err(io::Error::other("installation requires an installed Linux kernel").into());
     }
@@ -1758,6 +1794,9 @@ fn execute_hook(
     let bytes = lock.config_bytes()?;
     let fresh =
         source == MenuSource::Reset || (source == MenuSource::CreateIfMissing && bytes.is_none());
+    if fresh && source != MenuSource::Reset {
+        inventory.complete()?;
+    }
     let parsed = bytes
         .as_deref()
         .map(|bytes| -> Outcome<Document> { Ok(Document::parse(std::str::from_utf8(bytes)?)?) })
@@ -1874,13 +1913,37 @@ fn execute_hook(
     })
 }
 
+fn report_discovery(output: &mut ResultOutput, issues: &[limine_bootsmith::arch::DiscoveryIssue]) {
+    if issues.is_empty() {
+        return;
+    }
+    output.data["discovery_issues"] = json!(
+        issues
+            .iter()
+            .map(|issue| json!({
+                "path":issue.path.display().to_string(),
+                "version":issue.version,
+                "pkgbase":issue.base.as_ref().map(Pkgbase::as_str),
+                "message":issue.source.to_string()
+            }))
+            .collect::<Vec<_>>()
+    );
+    output
+        .warnings
+        .extend(issues.iter().map(ToString::to_string));
+    output.warnings.push(
+        "Kernel discovery was incomplete. Queued removals are deferred. Repair the affected kernel files and retry.".into()
+    );
+}
+
 fn finish_hook(
     args: &Cli,
     result: HookResult,
     priority: Option<firmware::Priority>,
     register: impl FnOnce(firmware::Priority) -> Outcome<firmware::Registration>,
 ) -> Outcome<ResultOutput> {
-    let complete = result.failures.is_empty()
+    let complete = result.discovery_issues.is_empty()
+        && result.failures.is_empty()
         && result.unavailable.is_empty()
         && result.cleanup_failures.is_empty();
     let retention_warnings = result
@@ -1928,6 +1991,7 @@ fn finish_hook(
         }));
     }
     output.data["failures"] = serde_json::Value::Array(failures);
+    report_discovery(&mut output, &result.discovery_issues);
     output.data["unavailable"] = json!(result.unavailable);
     output.data["cleanup_failures"] = json!(
         result
@@ -2018,7 +2082,7 @@ mod tests {
                 .is_err()
         );
         let inventory = |_: &Path| {
-            KernelInventory::new([InstalledKernel::new(
+            KernelInventory::authoritative([InstalledKernel::new(
                 "6.2",
                 "linux-lts".parse().unwrap(),
                 "/modules/6.2".into(),
@@ -2045,7 +2109,7 @@ mod tests {
 
     #[test]
     fn recovery_finishes_install_but_update_selects_new_kernels() {
-        let inventory = KernelInventory::new([
+        let inventory = KernelInventory::authoritative([
             InstalledKernel::new("6.1", "linux".parse().unwrap(), "/modules/6.1".into()).unwrap(),
             InstalledKernel::new("6.2", "linux-lts".parse().unwrap(), "/modules/6.2".into())
                 .unwrap(),
@@ -2131,6 +2195,7 @@ mod tests {
             warnings: vec!["could not delete an expired backup".into()],
             failures: vec![],
             unavailable: Default::default(),
+            discovery_issues: vec![],
             summary: Default::default(),
             publication: PublishReport::default(),
             recovery: None,
@@ -2256,7 +2321,7 @@ mod tests {
 
     #[test]
     fn menu_hook_only_selects_build_inputs_when_restoring_a_missing_menu() {
-        let inventory = KernelInventory::new([InstalledKernel::new(
+        let inventory = KernelInventory::authoritative([InstalledKernel::new(
             "6.1",
             "linux".parse().unwrap(),
             "/modules/6.1".into(),
@@ -2281,7 +2346,7 @@ mod tests {
 
     #[test]
     fn owned_bootstrap_rebuilds_every_kernel_without_first_install_mode() {
-        let inventory = KernelInventory::new([InstalledKernel::new(
+        let inventory = KernelInventory::authoritative([InstalledKernel::new(
             "6.1",
             "linux".parse().unwrap(),
             "/modules/6.1".into(),
@@ -2295,7 +2360,7 @@ mod tests {
 
     #[test]
     fn installing_from_a_rebuild_hook_widens_the_request_and_keeps_missing_targets() {
-        let inventory = KernelInventory::new([
+        let inventory = KernelInventory::authoritative([
             InstalledKernel::new("6.1", "linux".parse().unwrap(), "/modules/6.1".into()).unwrap(),
             InstalledKernel::new("6.2", "linux-lts".parse().unwrap(), "/modules/6.2".into())
                 .unwrap(),

@@ -192,6 +192,25 @@ pub(super) struct MountedRoot {
 }
 
 impl MountedRoot {
+    pub(super) fn contains_staging_path(&self, path: &Path) -> Result<bool, PublishError> {
+        self.verify()?;
+        if path.starts_with(self.path()) {
+            return Ok(true);
+        }
+        if self.expected().is_none() {
+            return Ok(false);
+        }
+        let esp = self.directory(self.path())?.metadata()?.dev();
+        for ancestor in path.ancestors() {
+            match ancestor.metadata() {
+                Ok(metadata) => return Ok(metadata.dev() == esp),
+                Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+                Err(error) => return Err(error.into()),
+            }
+        }
+        Err(PublishError::InvalidPath(path.into()))
+    }
+
     pub(super) fn require_mount_id(&self, expected: u64) -> Result<(), PublishError> {
         if self.mount_id != expected {
             return Err(PublishError::Configuration(format!(
@@ -263,7 +282,7 @@ impl MountedRoot {
             || (before.dev(), before.ino()) != (after.dev(), after.ino())
         {
             return Err(PublishError::Configuration(format!(
-                "{}: the opened ESP mount changed while the deployment was in use",
+                "{}: the opened directory or mount changed during the operation",
                 self.path.display()
             )));
         }

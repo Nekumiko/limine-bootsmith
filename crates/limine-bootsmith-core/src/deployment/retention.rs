@@ -1095,6 +1095,9 @@ impl RetentionScan<'_> {
             && coverage.gaps().is_empty()
             && let Some((store, machine)) = &policy.full_cleanup
         {
+            if store.try_exists()? && self.volume.contains_staging_path(&store.canonicalize()?)? {
+                return Err(PublishError::InvalidPath(store.clone()));
+            }
             let blockers_before = report.blockers.len();
             let mut live = std::collections::HashSet::new();
             for path in coverage.referenced_paths().collect::<BTreeSet<_>>() {
@@ -1432,18 +1435,32 @@ fn delete_retired(
     directory: bool,
     observer: &mut impl PublishObserver,
 ) -> Result<(), PublishError> {
-    observer
-        .after(PublishStep::BeforeDeletion, path)
-        .and_then(|()| volume.unlink(path, directory))
-        .map_err(|error| match error.kind() {
-            io::ErrorKind::PermissionDenied
-            | io::ErrorKind::ResourceBusy
-            | io::ErrorKind::WouldBlock => PublishError::DeferredDeletion {
-                path: path.into(),
-                error,
-            },
-            _ => PublishError::Io(error),
-        })
+    delete_checked(volume, path, directory, observer, || Ok(()))
+}
+
+fn delete_checked(
+    volume: &MountedRoot,
+    path: &Path,
+    directory: bool,
+    observer: &mut impl PublishObserver,
+    revalidate: impl FnOnce() -> Result<(), PublishError>,
+) -> Result<(), PublishError> {
+    let deletion = match observer.after(PublishStep::BeforeDeletion, path) {
+        Ok(()) => {
+            revalidate()?;
+            volume.unlink(path, directory)
+        }
+        Err(e) => Err(e),
+    };
+    deletion.map_err(|error| match error.kind() {
+        io::ErrorKind::PermissionDenied
+        | io::ErrorKind::ResourceBusy
+        | io::ErrorKind::WouldBlock => PublishError::DeferredDeletion {
+            path: path.into(),
+            error,
+        },
+        _ => PublishError::Io(error),
+    })
 }
 
 fn remove_tombstone(

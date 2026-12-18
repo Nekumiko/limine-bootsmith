@@ -436,6 +436,7 @@ dependencies = [
  "flate2",
  "hex",
  "limine-config",
+ "proptest",
  "rustix",
  "serde",
  "tempfile",

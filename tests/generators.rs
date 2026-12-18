@@ -110,6 +110,7 @@ printf 'initrd for %s\n' "$version" > "$1"
         .iter()
         .zip(&destinations)
         .map(|(kernel, destination)| BuildJob {
+            workspace: staging,
             kernel,
             variant: BootVariant::Normal,
             output: &KernelOutput::Linux,
@@ -134,12 +135,13 @@ printf 'initrd for %s\n' "$version" > "$1"
 
     let target: BootTarget = "UEFI/x86-64/x86-64".parse().unwrap();
     let scope = ValidationScope::Single(target);
-    let store = ProducerStore::new(&staging.join("kernels")).unwrap();
+
     let group = ManagedGroup::new(
         "e84d81cec6234fd6a4a8f3a92794593c".parse().unwrap(),
         EntryTitle::new("Example Linux").unwrap(),
     )
     .unwrap();
+    let store = ProducerStore::open(&staging.join("kernels"), group.machine()).unwrap();
     let (keys, entries): (Vec<_>, Vec<_>) = completed
         .into_iter()
         .zip(destinations)
@@ -339,6 +341,7 @@ fi
             });
             let destination = directory.join(format!("uki-{native_uki}-{index}.efi"));
             let job = BuildJob {
+                workspace: &directory,
                 kernel: &kernel,
                 variant: BootVariant::Normal,
                 output: &output,
@@ -457,6 +460,7 @@ fn installed_generators_build_and_sign_real_ukis() {
         let name = runner.generator().unwrap();
         let image = directory.join(format!("{name}.efi"));
         let job = BuildJob {
+            workspace: directory,
             kernel: &kernel,
             variant: BootVariant::Normal,
             output: &options,
@@ -521,6 +525,7 @@ fn native_dracut_forwards_supported_uki_overrides_and_rejects_the_others() {
                os_release: Option<&std::path::Path>,
                ukify_config: Option<&std::path::Path>| {
         runner.build(&BuildRequest {
+            workspace: dir,
             version: "6.1",
             variant: BootVariant::Normal,
             output: BuildOutput::Uki {

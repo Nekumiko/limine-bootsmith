@@ -7,10 +7,12 @@ mod enrollment;
 mod fallback;
 mod install;
 pub mod layout;
+pub(crate) mod producer;
 mod publish;
 mod recovery_bundle;
 mod retention;
 mod volume;
+pub use producer::{GeneratorActivity, resolve_prospective_path};
 
 pub use crate::checksum::{
     ArtifactBinding, ArtifactIdentity, ArtifactResolver, BootVolumeContext, DigestError,

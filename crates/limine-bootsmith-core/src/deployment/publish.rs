@@ -1193,23 +1193,8 @@ impl LockedConfig {
     }
 
     pub fn contains_staging_path(&self, path: &Path) -> Result<bool, PublishError> {
-        use std::os::unix::fs::MetadataExt;
         self.verify_volume()?;
-        if path.starts_with(&self.boot) {
-            return Ok(true);
-        }
-        if self.volume.expected().is_none() {
-            return Ok(false);
-        }
-        let esp = self.volume.directory(&self.boot)?.metadata()?.dev();
-        for ancestor in path.ancestors() {
-            match ancestor.metadata() {
-                Ok(metadata) => return Ok(metadata.dev() == esp),
-                Err(error) if error.kind() == io::ErrorKind::NotFound => {}
-                Err(error) => return Err(error.into()),
-            }
-        }
-        Err(PublishError::InvalidPath(path.into()))
+        self.volume.contains_staging_path(path)
     }
 
     pub(super) fn host_draft(&self) -> Result<NamedTempFile, PublishError> {

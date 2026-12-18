@@ -1039,7 +1039,7 @@ mod tests {
                 Ok(())
             });
             assert!(
-                matches!(result, Err(error) if error.to_string().contains("opened ESP mount changed"))
+                matches!(result, Err(error) if error.to_string().contains("opened directory or mount changed"))
             );
             if step == PublishStep::ConfigStaged {
                 assert_eq!(fs::read_to_string(&config).unwrap(), original.to_string());

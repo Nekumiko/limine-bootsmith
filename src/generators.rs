@@ -6,9 +6,9 @@ use std::io::{self, BufRead, BufReader, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
+use crate::build::{BuildOutput, BuildRequest, BuildRunner};
 use crate::deployment::EfiImage;
 use crate::managed::BootVariant;
-use crate::mkinitcpio::{BuildOutput, BuildRequest, BuildRunner};
 
 #[derive(Clone, Debug)]
 pub struct Microcode {
@@ -139,7 +139,7 @@ impl BuildRunner for Booster {
     }
 
     fn build(&mut self, request: &BuildRequest<'_>) -> io::Result<()> {
-        let work = tempfile::tempdir_in(request.destination.parent().expect("job directory"))?;
+        let work = tempfile::tempdir_in(request.workspace)?;
         let image = match request.output {
             BuildOutput::Linux => request.destination.into(),
             BuildOutput::Uki { .. } => work.path().join("initramfs.img"),
@@ -235,7 +235,7 @@ impl BuildRunner for Dracut {
             }
             _ => None,
         };
-        let work = tempfile::tempdir_in(request.destination.parent().expect("job directory"))?;
+        let work = tempfile::tempdir_in(request.workspace)?;
         let image = match request.output {
             BuildOutput::Uki { .. } if native_options.is_none() => {
                 work.path().join("initramfs.img")
@@ -349,11 +349,19 @@ pub(crate) fn run_generator(command: &mut Command, request: &BuildRequest<'_>) -
             )
         })
     });
+    use std::os::unix::process::CommandExt;
+    let mut activity = crate::deployment::GeneratorActivity::starting(request.workspace)?;
     let mut child = command
+        .process_group(0)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()?;
+    if let Err(error) = activity.started(child.id()) {
+        let _ = child.kill();
+        let _ = child.wait();
+        return Err(error);
+    }
     let stdout = child.stdout.take().expect("piped generator stdout");
     let stderr = child.stderr.take().expect("piped generator stderr");
     let (status, out, err) = std::thread::scope(|scope| {
