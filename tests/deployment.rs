@@ -2364,6 +2364,137 @@ fn enrollment_blocks_fatal_menu_and_native_protocol_and_checks_riscv_startup_dtb
 }
 
 #[test]
+fn ordinary_cleanup_keeps_the_last_kernel_used_by_the_repair_copy() {
+    let test = TestEsp::new();
+    let lock = test.lock();
+    let scope = ValidationScope::Single(UEFI);
+    let resolver = disk(&test.esp, scope.targets());
+    let context = DeploymentContext {
+        scope: &scope,
+        resolver: &resolver,
+    };
+    let (asset, old) = asset_and_config(&test, b"old kernel");
+    let kernel = test.esp.join(asset.relative_path());
+    let current = lock.read().unwrap();
+    lock.publish(&current, &old, &[asset], &mut NoObserver)
+        .unwrap();
+    lock.publish(&old, &current, &[], &mut NoObserver).unwrap();
+    let repair = test
+        .esp
+        .join("EFI/Bootsmith/.state/root/before-repair.conf");
+    fs::write(&repair, old.to_string()).unwrap();
+    let mut policy = RetentionPolicy::new(1, 0);
+    policy.complete_inventory = true;
+    let report = lock
+        .prune(context, &policy, false, &mut NoObserver)
+        .unwrap();
+    assert!(!report.retired_pairs.is_empty());
+    assert!(report.assets.removed.is_empty());
+    assert_eq!(fs::read(&kernel).unwrap(), b"old kernel");
+    policy.prune_all(test.modules.join("unused-store"), machine());
+    // Without a matching receipt, full cleanup must also retain the copy.
+    let unverified = lock
+        .prune(context, &policy, false, &mut NoObserver)
+        .unwrap();
+    assert!(unverified.repair_backup.is_none());
+    assert!(unverified.assets.removed.is_empty());
+    assert!(kernel.exists() && repair.exists());
+    fs::write(
+        repair.with_extension("digest"),
+        hash_bytes(old.to_string().as_bytes()).to_string(),
+    )
+    .unwrap();
+    let full = lock
+        .prune(context, &policy, false, &mut NoObserver)
+        .unwrap();
+    assert_eq!(full.repair_backup.as_ref(), Some(&repair));
+    assert!(!kernel.exists() && !repair.exists());
+}
+
+#[test]
+fn cleanup_retries_interrupted_repair_receipt_deletion() {
+    let test = TestEsp::new();
+    let lock = test.lock();
+    let scope = ValidationScope::Single(UEFI);
+    let resolver = disk(&test.esp, scope.targets());
+    let context = DeploymentContext {
+        scope: &scope,
+        resolver: &resolver,
+    };
+    let mut policy = RetentionPolicy::new(1, 0);
+    policy.prune_all(test.modules.join("unused-store"), machine());
+    let repair = test
+        .esp
+        .join("EFI/Bootsmith/.state/root/before-repair.conf");
+    let receipt = repair.with_extension("digest");
+    fs::create_dir_all(repair.parent().unwrap()).unwrap();
+    let original = "# previous menu\n";
+    fs::write(&repair, original).unwrap();
+    let digest = hash_bytes(original.as_bytes()).to_string();
+    fs::write(&receipt, &digest).unwrap();
+    fs::write(
+        &test.config,
+        "wallpaper: boot():/EFI/Bootsmith/.state/root/before-repair.digest\n",
+    )
+    .unwrap();
+    let protected = lock
+        .prune(context, &policy, false, &mut NoObserver)
+        .unwrap();
+    assert!(!protected.changed());
+    assert!(
+        protected
+            .blockers
+            .iter()
+            .any(|reason| reason.contains("references an older backup")),
+        "{protected:?}"
+    );
+    assert!(repair.exists() && receipt.exists());
+    fs::write(&test.config, "# active config\n").unwrap();
+    let plan = preview_prune(&test.esp, &test.config, context, &policy).unwrap();
+    assert_eq!(plan.reclaimed_bytes, (original.len() + digest.len()) as u64);
+    let interrupted = lock.prune(context, &policy, false, &mut |step, path: &Path| {
+        if step == PublishStep::BeforeDeletion && path == receipt {
+            return Err(io::Error::other("interrupted"));
+        }
+        Ok(())
+    });
+    assert!(interrupted.is_err());
+    assert!(!repair.exists() && receipt.exists());
+    let preview = preview_prune(&test.esp, &test.config, context, &policy).unwrap();
+    assert!(preview.changed() && receipt.exists());
+    assert_eq!(preview.reclaimed_bytes, digest.len() as u64);
+    assert!(preview.repair_backup.is_none());
+    assert_eq!(preview.orphaned_receipt.as_ref(), Some(&receipt));
+    let changed = lock.prune(context, &policy, false, &mut |step, _: &Path| {
+        if step == PublishStep::BeforeCleanup {
+            fs::write(&receipt, "unrelated")?;
+        }
+        Ok(())
+    });
+    assert!(changed.is_err());
+    assert!(
+        !lock
+            .prune(context, &policy, false, &mut NoObserver)
+            .unwrap()
+            .changed()
+    );
+    assert_eq!(fs::read_to_string(&receipt).unwrap(), "unrelated");
+    fs::write(&receipt, digest).unwrap();
+    assert!(
+        lock.prune(context, &policy, false, &mut NoObserver)
+            .unwrap()
+            .changed()
+    );
+    assert!(!receipt.exists());
+    assert!(
+        !lock
+            .prune(context, &policy, false, &mut NoObserver)
+            .unwrap()
+            .changed()
+    );
+}
+
+#[test]
 fn fresh_prune_retires_confirmed_missing_inventory_records_without_unlinking() {
     let test = TestEsp::new();
     let lock = test.lock();

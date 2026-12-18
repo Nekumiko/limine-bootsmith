@@ -193,6 +193,7 @@ pub struct PruneReport {
     pub stale_records: Vec<PathBuf>,
     pub blockers: Vec<String>,
     pub repair_backup: Option<PathBuf>,
+    pub orphaned_receipt: Option<PathBuf>,
     pub backup_store: Option<PathBuf>,
     pub builds: Vec<PathBuf>,
     pub temporary: Vec<PathBuf>,
@@ -202,6 +203,7 @@ pub struct PruneReport {
 impl PruneReport {
     pub fn changed(&self) -> bool {
         self.repair_backup.is_some()
+            || self.orphaned_receipt.is_some()
             || self.backup_store.is_some()
             || !self.builds.is_empty()
             || !self.temporary.is_empty()
@@ -545,7 +547,8 @@ impl LockedConfig {
             || !report.assets.removed.is_empty()
             || !report.temporary.is_empty()
             || !report.builds.is_empty()
-            || report.repair_backup.is_some();
+            || report.repair_backup.is_some()
+            || report.orphaned_receipt.is_some();
         if retiring {
             // Standalone cleanup also needs the durability barrier.
             for path in &paths.configs {
@@ -567,15 +570,21 @@ impl LockedConfig {
         if retiring && !coverage.still_current() {
             return Err(PublishError::StaleConfig);
         }
-        if let Some(path) = &report.repair_backup {
+        if report.repair_backup.is_some() || report.orphaned_receipt.is_some() {
             let receipt = self.state_dir().join(REPAIR_DIGEST);
-            let digest = self.digest(path)?;
-            if Some(digest) != paths.repair_digest
-                || self.volume.text(&receipt)? != digest.to_string()
-            {
-                return Err(PublishError::Collision(path.clone()));
+            let repair = self.state_dir().join(layout::REPAIR);
+            let digest = paths.repair_digest.expect("verified repair receipt");
+            if self.volume.text(&receipt)? != digest.to_string() {
+                return Err(PublishError::Collision(receipt));
             }
-            delete_retired(&self.volume, path, false, observer)?;
+            if report.repair_backup.is_some() {
+                if self.digest(&repair)? != digest {
+                    return Err(PublishError::Collision(repair));
+                }
+                delete_retired(&self.volume, &repair, false, observer)?;
+            } else if self.volume.exists(&repair)? {
+                return Err(PublishError::Collision(repair));
+            }
             delete_retired(&self.volume, &receipt, false, observer)?;
             sync_directory(
                 &self.volume,
@@ -796,6 +805,7 @@ pub fn storage(
         ..Default::default()
     };
     let backups = volume.state(&directory).join(BACKUPS);
+    let repair = volume.state(&directory).join(layout::REPAIR);
     for (relative, record) in inventory.assets {
         let path = boot.join(&relative);
         let mut consumers = BTreeSet::new();
@@ -814,7 +824,7 @@ pub fn storage(
             ("unverifiable", &mut report.unverifiable)
         } else if consumers
             .iter()
-            .any(|(menu, _)| !menu.starts_with(&backups))
+            .any(|(menu, _)| !menu.starts_with(&backups) && menu != &repair)
         {
             ("active", &mut report.active)
         } else if !consumers.is_empty() {
@@ -895,10 +905,11 @@ impl RetentionScan<'_> {
                 break coverage;
             }
             if paths.repair_digest.is_some() {
-                let repair = self.volume.state(self.directory).join(layout::REPAIR);
-                let file = self.volume.file(&repair)?;
-                if identity(self.boot, &repair, &file.metadata()?)
-                    .map_or(true, |id| coverage.references(&id))
+                let state = self.volume.state(self.directory);
+                let repair = state.join(layout::REPAIR);
+                if paths.configs.contains(&state.join(REPAIR_DIGEST))
+                    || self.referenced(&coverage, &repair)?
+                    || self.referenced(&coverage, &state.join(REPAIR_DIGEST))?
                 {
                     paths.configs.push(repair);
                     paths.repair_digest = None;
@@ -969,10 +980,27 @@ impl RetentionScan<'_> {
         }
         if coverage.gaps().is_empty() {
             report.retired_pairs.clone_from(&paths.expired_pairs);
-            if paths.repair_digest.is_some() {
+            if let Some(digest) = paths.repair_digest {
                 let path = self.volume.state(self.directory).join(layout::REPAIR);
-                report.reclaimed_bytes += self.volume.file(&path)?.metadata()?.len();
+                report.reclaimed_bytes +=
+                    self.volume.file(&path)?.metadata()?.len() + digest.to_string().len() as u64;
                 report.repair_backup = Some(path);
+            } else if policy.is_full_cleanup() {
+                // A previous run may have removed the copy but stopped before its receipt.
+                let state = self.volume.state(self.directory);
+                let receipt = state.join(REPAIR_DIGEST);
+                if !self.volume.exists(&state.join(layout::REPAIR))?
+                    && self.volume.exists(&receipt)?
+                    && !paths.configs.contains(&receipt)
+                    && !self.referenced(&coverage, &receipt)?
+                    && let Ok(text) = self.volume.text(&receipt)
+                    && let Ok(digest) = text.parse::<Blake2bDigest>()
+                    && text == digest.to_string()
+                {
+                    paths.repair_digest = Some(digest);
+                    report.reclaimed_bytes += text.len() as u64;
+                    report.orphaned_receipt = Some(receipt);
+                }
             }
         }
         if remove_assets && !policy.complete_inventory && !inventory.assets.is_empty() {
@@ -1102,6 +1130,11 @@ impl RetentionScan<'_> {
         Ok((paths, inventory, coverage, report))
     }
 
+    fn referenced(&self, coverage: &ReferenceCoverage, path: &Path) -> io::Result<bool> {
+        let metadata = self.volume.file(path)?.metadata()?;
+        Ok(identity(self.boot, path, &metadata).map_or(true, |id| coverage.references(&id)))
+    }
+
     // Also handle retries after the final generation or index was removed.
     fn plan_backup_store(
         &self,
@@ -1197,19 +1230,19 @@ impl RetentionScan<'_> {
             })
             .collect::<io::Result<BTreeSet<_>>>()?;
         let repair = self.volume.state(self.directory).join(layout::REPAIR);
-        if (policy.is_full_cleanup() || pins.contains(&repair))
-            && self.volume.exists(&repair)?
-            && !paths.configs.contains(&repair)
-        {
-            let digest = super::hash_reader(self.volume.file(&repair)?)?;
-            if !pins.contains(&repair)
-                && self
+        if self.volume.exists(&repair)? && !paths.configs.contains(&repair) {
+            // A retained repair copy can be the last menu using an old artifact.
+            if policy.is_full_cleanup() && !pins.contains(&repair) {
+                let digest = super::hash_reader(self.volume.file(&repair)?)?;
+                if self
                     .volume
                     .text(&self.volume.state(self.directory).join(REPAIR_DIGEST))
                     .is_ok_and(|text| text == digest.to_string())
-            {
-                paths.repair_digest = Some(digest);
-            } else {
+                {
+                    paths.repair_digest = Some(digest);
+                }
+            }
+            if paths.repair_digest.is_none() {
                 paths.configs.push(repair);
             }
         }

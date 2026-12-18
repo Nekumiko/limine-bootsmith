@@ -177,9 +177,10 @@ limine-bootsmith reset --dry-run
 - `refresh` updates file checksums and renews EFI enrollment if needed. Use
   `--role wallpaper` or an entry selector to limit its scope.
 - `rebuild` regenerates all installed kernels when no package base is given.
-- `reset` replaces the menu with a fresh one. It saves the existing config, if
-  present, to `before-repair.conf` in the installation state directory, replacing any earlier
-  copy at that path. Set `default_entry` in `[limine]` to select the new default.
+- `reset` replaces the menu with a fresh one. When the menu changes, Bootsmith saves
+  the existing config, if present, to `before-repair.conf` in the installation
+  state directory. An unchanged menu leaves any earlier repair copy intact
+  unless you use `--prune`. Set `default_entry` in `[limine]` to select the new default.
 
 ## Managed menu entries
 
@@ -316,6 +317,8 @@ keep additional backups. Use `retention.keep_previous` and
 `retention.pinned_backups` to control the history. Set `keep_previous = 0` to
 rotate out every unpinned, unused previous generation on ordinary updates.
 This setting alone leaves the repair copy and host build store in place.
+Ordinary cleanup and updates preserve files referenced by the repair copy.
+Storage reports files used only by backups or the repair copy as rollback only.
 
 To delete unused managed files, list every other menu that can reference the
 files in `retention.additional_configs` and bind any extra volumes they use.
@@ -338,8 +341,9 @@ and configure their volumes first. Both commands override `keep_previous` for on
 - `sudo limine-bootsmith cleanup --all` keeps the current menu. Add
   `--dry-run --details` to list eligible files without writing.
 - `sudo limine-bootsmith reset --prune` builds a fresh menu from installed kernels
-  and settings. **Manual edits to the current menu and the previous repair copy
-  will be lost.** Pruning starts only after successful publication. With
+  and settings. **Manual edits to the current menu will be lost. Pruning
+  removes the verified repair copy even when the menu is unchanged.**
+  Pruning starts only after successful publication. With
   `--dry-run`, the final file list depends on builds that haven't run yet.
 
 Both commands remove all unpinned backups, including the backup of the active
@@ -350,6 +354,8 @@ pruning. When no other files remain, Bootsmith deletes `.order.toml` and the
 Both commands also remove unused managed boot files,
 the verified `before-repair.conf` copy, obsolete builds for this machine
 in `hook.producer_store`, and recognized abandoned staging directories.
+If cleanup stops after deleting the repair copy, rerunning `cleanup --all`
+removes its leftover `before-repair.digest` receipt when valid and unreferenced.
 Bootsmith preserves pinned generations and files used by retained menus.
 It leaves settings, loader installation, enrollment, and replacement recovery
 files in place. Cleanup reports the logical size of the selected files in bytes.

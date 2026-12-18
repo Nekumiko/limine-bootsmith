@@ -2004,9 +2004,30 @@ printf 'initrd' > "$destination""#,
             .unwrap()
             .contains(&hash_bytes(b"kernel two").to_string())
     );
+    let retry = ok(&["reset", "--prune"]);
+    let retention = &retry["publication"]["retention"];
+    assert_eq!(retention["reclaimed_bytes"], 0, "{retry}");
+    assert!(retention["repair_backup"].is_null());
+    assert!(!repair.exists());
+
+    let previous = fs::read(&config).unwrap();
     fs::write(&kernel, "kernel three").unwrap();
     ok(&["reset"]);
-    assert!(repair.exists());
+    assert_eq!(fs::read(&repair).unwrap(), previous);
+    ok(&["reset"]);
+    assert_eq!(fs::read(&repair).unwrap(), previous);
+    fs::write(
+        root.join("settings.toml"),
+        format!("{settings}\n[retention]\nkeep_previous=0\ncomplete_inventory=true\n"),
+    )
+    .unwrap();
+    let ordinary = ok(&["cleanup", "--complete-inventory", "--dry-run"]);
+    assert_eq!(ordinary["artifacts"], serde_json::json!([]), "{ordinary}");
+    assert!(ordinary["repair_backup"].is_null());
+    let storage = ok(&["storage"]);
+    assert_eq!(storage["reclaimable"], 0);
+    assert!(storage["rollback_only"].as_u64().unwrap() > 0);
+    fs::write(root.join("settings.toml"), settings).unwrap();
     let preview = ok(&["cleanup", "--all", "--dry-run"]);
     assert!(preview["would_change"].as_bool().unwrap());
     assert!(repair.exists());

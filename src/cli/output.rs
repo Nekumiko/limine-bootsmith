@@ -145,6 +145,7 @@ fn prune_data(report: &PruneReport) -> Outcome<Value> {
         "retained": retained,
         "stale_records": path_values(&report.stale_records)?,
         "backup_store": report.backup_store.as_deref().map(json_path).transpose()?,
+        "orphaned_receipt": report.orphaned_receipt.as_deref().map(json_path).transpose()?,
         "repair_backup": report.repair_backup.as_deref().map(json_path).transpose()?,
         "builds": path_values(&report.builds)?,
         "temporary": path_values(&report.temporary)?,

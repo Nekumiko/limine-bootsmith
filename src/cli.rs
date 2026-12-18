@@ -884,6 +884,11 @@ fn cleanup_summary(report: &PruneReport, preview: bool) -> String {
             "backup directory",
             "backup directories",
         ),
+        (
+            usize::from(report.orphaned_receipt.is_some()),
+            "orphaned repair receipt",
+            "orphaned repair receipts",
+        ),
         (report.builds.len(), "build generation", "build generations"),
         (
             report.temporary.len(),
@@ -977,6 +982,10 @@ fn prune_output(
             ("Backups", report.retired_pairs.as_slice()),
             ("Backup directory and index", report.backup_store.as_slice()),
             ("Repair backup", report.repair_backup.as_slice()),
+            (
+                "Orphaned repair receipt",
+                report.orphaned_receipt.as_slice(),
+            ),
             ("Build generations", report.builds.as_slice()),
             ("Temporary directories", report.temporary.as_slice()),
         ] {

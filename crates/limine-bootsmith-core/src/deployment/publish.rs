@@ -570,6 +570,13 @@ pub struct ObservedConfig<'a> {
     pub retain_previous: bool,
 }
 
+impl<'a> ObservedConfig<'a> {
+    pub(super) fn repair_copy(self, updated: &[u8]) -> Option<&'a [u8]> {
+        self.bytes
+            .filter(|bytes| self.save_original && *bytes != updated)
+    }
+}
+
 pub(super) struct Enrollment<'a> {
     pub binary: &'a Path,
     pub runner: &'a mut dyn EnrollmentRunner,
@@ -1466,12 +1473,10 @@ impl LockedConfig {
 
     pub(super) fn save_original(
         &self,
-        before: ObservedConfig<'_>,
+        original: Option<&[u8]>,
         observer: &mut impl PublishObserver,
     ) -> Result<(), PublishError> {
-        if before.save_original
-            && let Some(bytes) = before.bytes
-        {
+        if let Some(bytes) = original {
             write_atomic(
                 &self.volume,
                 &self.state_dir().join(layout::REPAIR),
@@ -1540,6 +1545,7 @@ impl LockedConfig {
             .map_or(Ok(super::fallback::FallbackPlan::default()), |fallback| {
                 fallback.plan(self, updated.as_bytes(), None, false)
             })?;
+        let repair = before.repair_copy(updated.as_bytes());
         let original_len = before.bytes.map_or(0, <[u8]>::len) as u64;
         let overhead = if before.bytes == Some(updated.as_bytes()) {
             0
@@ -1550,11 +1556,7 @@ impl LockedConfig {
                 0
             })
         }
-        .saturating_add(if before.save_original {
-            original_len
-        } else {
-            0
-        });
+        .saturating_add(repair.map_or(0, |bytes| bytes.len() as u64));
         let fallback_change = fallback.needs_transaction(&self.volume)?;
         self.check_space(
             artifacts,
@@ -1569,7 +1571,7 @@ impl LockedConfig {
         let mut report = self.publish_assets(artifacts, observer)?;
         self.verify_artifacts(artifacts, context)?;
         report.warnings.extend(fallback.warning.iter().cloned());
-        self.save_original(before, observer)?;
+        self.save_original(repair, observer)?;
         if fallback_change {
             let (primary, image) = fallback
                 .primary

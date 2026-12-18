@@ -964,19 +964,12 @@ impl ValidatedConfig<'_> {
         if unchanged && !fallback_change {
             lock.check_space(
                 artifacts,
-                (if marked { 0 } else { filename.len() as u64 }).saturating_add(
-                    if self.before.save_original {
-                        self.before.bytes.map_or(0, |bytes| bytes.len() as u64)
-                    } else {
-                        0
-                    },
-                ),
+                if marked { 0 } else { filename.len() as u64 },
                 min_free,
             )?;
             let mut report = lock.publish_assets(artifacts, observer)?;
             report.warnings.extend(fallback.warning);
             lock.verify_artifacts(artifacts, Some(context))?;
-            lock.save_original(self.before, observer)?;
             if !marked {
                 write_atomic(
                     &lock.volume,
@@ -999,17 +992,14 @@ impl ValidatedConfig<'_> {
 
         let new = Pair::new(self.updated.as_bytes(), &image);
 
+        let repair = self.before.repair_copy(self.updated.as_bytes());
         let needed = enrolled_space(
             self.before.bytes.map_or(0, <[u8]>::len),
             self.updated.len(),
             self.old_image.len(),
             image.len(),
         )
-        .saturating_add(if self.before.save_original {
-            self.before.bytes.map_or(0, |bytes| bytes.len() as u64)
-        } else {
-            0
-        });
+        .saturating_add(repair.map_or(0, |bytes| bytes.len() as u64));
         lock.check_space(
             artifacts,
             needed.saturating_add(if fallback_change {
@@ -1023,7 +1013,7 @@ impl ValidatedConfig<'_> {
         report.warnings.extend(fallback.warning.iter().cloned());
         lock.verify_artifacts(artifacts, Some(context))?;
         lock.ensure_observed(self.before.bytes)?;
-        lock.save_original(self.before, observer)?;
+        lock.save_original(repair, observer)?;
         if let Some(old) = self.old
             && let Some(bytes) = self.before.bytes
             && old == Pair::new(bytes, &self.old_image)
