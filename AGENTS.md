@@ -27,6 +27,12 @@ See [CLI UX guidelines](docs/cli-ux.md) for examples and test cases.
 8. **Design writes for recovery.** Make interrupted transitions recognizable and safe to resume or reverse. Test failure and retry at durability boundaries.
 9. **Make guarantees explicit at boundaries.** Encode safety assumptions in validated types or explicit state, or check them where the operation depends on them.
 
+## What to commit
+
+Keep implementation plans, design proposals, drafts, and scratch notes local.
+Do not commit them unless explicitly requested. Put local working documents in
+`.artifacts/` and check the staged paths before committing.
+
 ## Git commit messages
 
 - Use `<type>: <summary>` for ordinary commits. Choose `feat` for new behavior, `fix` for bug fixes, `refactor` for changes that preserve behavior, `perf` for performance improvements, `docs` for documentation, `test` for tests, and `chore` for maintenance.

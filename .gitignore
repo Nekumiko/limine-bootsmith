@@ -5,6 +5,8 @@ target/
 /bootsmith-test/
 
 # Local plans, reference checkouts, and test artifacts.
+*-plan.md
+*-proposal.md
 /.archive/
 /.artifacts/
 /.reference/
