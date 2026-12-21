@@ -1328,9 +1328,23 @@ impl SwitchJournal {
                 report.rollback_config = Some(config);
                 report.rollback_image = Some(binary);
             }
+            lock.commit_pair(
+                super::enrollment::Pair {
+                    config: active(main),
+                    binary: active(loader),
+                },
+                observer,
+            )?;
         } else if !self.enrolled && !self.initial && self.repair.is_none() {
             let previous = lock.volume.read(&work.join(old))?;
-            report.rollback_config = Some(lock.store_plain_backup(&previous, observer)?);
+            // Aborting a switch retains the discarded candidate for inspection,
+            // but does not prove that it was ever the active menu.
+            let state = if restore {
+                super::retention::BackupState::Staged
+            } else {
+                super::retention::BackupState::Committed
+            };
+            report.rollback_config = Some(lock.store_plain_copy(&previous, state, observer)?);
             let path = lock.state_dir().join(PREVIOUS_BINARY);
             let previous = lock.volume.read(&work.join(old_binary))?;
             write_atomic(
@@ -2334,6 +2348,111 @@ mod tests {
     }
 
     #[test]
+    fn formatting_preserves_the_loader_and_recovers_the_managed_fallback() {
+        use crate::config::semantic::ValidationScope;
+        use crate::deployment::{
+            BootMedium, DiskCoordinate, DiskResolver, EnrollmentRunner, LocalVolume, PublishStep,
+        };
+
+        struct Enroll;
+        impl EnrollmentRunner for Enroll {
+            fn prepare(&mut self, path: &Path, hash: Blake2bDigest) -> io::Result<()> {
+                assert_eq!(fs::read(path)?, image(hash_bytes(b"timeout:5\n")));
+                fs::write(path, image(hash))
+            }
+        }
+
+        for stop in [
+            PublishStep::ConfigNamed,
+            PublishStep::BinaryNamed,
+            PublishStep::FallbackBinaryNamed,
+        ] {
+            let (boot, lock, mut policy) = fixture();
+            use rustix::fs::{AtFlags, CWD, StatxFlags, statx};
+            let identity = lock.volume.expected().unwrap().clone();
+            let config = lock.config.clone();
+            drop(lock);
+            let mount = statx(CWD, boot.path(), AtFlags::empty(), StatxFlags::MNT_ID).unwrap();
+            let lock = LockedConfig::acquire_recovery_overlay(
+                boot.path(),
+                &config,
+                mount.stx_mnt_id,
+                identity,
+            )
+            .unwrap();
+            let original = b"timeout:5\n";
+            let primary = policy.primary.clone();
+            let fallback = boot.path().join("EFI/BOOT/BOOTX64.EFI");
+            fs::create_dir_all(fallback.parent().unwrap()).unwrap();
+            let sibling = fallback.with_file_name("limine.conf");
+            for path in [&sibling, &lock.config] {
+                fs::write(path, original).unwrap();
+            }
+            for path in [&primary, &fallback] {
+                fs::write(path, image(hash_bytes(original))).unwrap();
+            }
+            record_owner(&lock, &sibling, &fallback);
+            let package = boot.path().join("packaged.efi");
+            fs::write(&package, [image(ZERO), b"newer".to_vec()].concat()).unwrap();
+            policy.replacement = Some(package);
+            let target = "UEFI/x86-64/x86-64".parse().unwrap();
+            let scope = ValidationScope::Single(target);
+            let mut resolver = DiskResolver::new();
+            let disk = DiskCoordinate::new(false, 1, 1).unwrap();
+            resolver
+                .add_target(
+                    target,
+                    BootMedium::Disk {
+                        boot: disk,
+                        config: disk,
+                    },
+                    [LocalVolume::new(disk, boot.path()).unwrap()],
+                )
+                .unwrap();
+            resolver.set_fallback(policy);
+            resolver.keep_loader_version();
+            let before = lock.read().unwrap();
+            let candidate = crate::ownership::format(&before, scope.targets()).unwrap();
+            let result = lock
+                .prepare(PublicationRequest {
+                    before: &before,
+                    candidate: &candidate,
+                    artifacts: &[],
+                    context: Some(DeploymentContext {
+                        scope: &scope,
+                        resolver: &resolver,
+                    }),
+                    mode: PublicationMode::Enrolled {
+                        binary: &primary,
+                        runner: &mut Enroll,
+                    },
+                    minimum_free_bytes: 0,
+                    generation: None,
+                })
+                .unwrap()
+                .apply(&mut |step, _: &Path| {
+                    if step == stop {
+                        Err(io::Error::other("interrupt"))
+                    } else {
+                        Ok(())
+                    }
+                });
+            assert!(result.is_err(), "{stop:?}");
+
+            lock.recover_enrollment_for(&primary, RecoveryAction::Finish, &mut NoObserver)
+                .unwrap()
+                .expect("pending format");
+            let formatted = b"timeout: 5\n";
+            for path in [&sibling, &lock.config] {
+                assert_eq!(fs::read(path).unwrap(), formatted);
+            }
+            for path in [&primary, &fallback] {
+                assert_eq!(fs::read(path).unwrap(), image(hash_bytes(formatted)));
+            }
+        }
+    }
+
+    #[test]
     fn separate_fallback_does_not_depend_on_the_primary_config_when_disabled() {
         use crate::config::semantic::ValidationScope;
         use crate::deployment::{
@@ -2587,6 +2706,20 @@ mod tests {
                     assert!(report.rollback_config.unwrap().exists());
                     let installed = root.join("EFI/BOOT");
                     let finish = matches!(action, RecoveryAction::Finish);
+                    let history = lock
+                        .backup_history(&lock.read().unwrap(), &Default::default())
+                        .unwrap();
+                    if finish {
+                        assert_eq!(history.previous().unwrap().config().unwrap(), "# old\n");
+                    } else {
+                        assert!(history.previous().is_err());
+                        assert!(
+                            history
+                                .records
+                                .iter()
+                                .any(|r| r.staged && r.config().unwrap() == "# new\n")
+                        );
+                    }
                     assert_eq!(installed.join("BOOTX64.EFI").exists(), finish);
                     assert_eq!(installed.join("limine.conf").exists(), finish);
                     assert_eq!(

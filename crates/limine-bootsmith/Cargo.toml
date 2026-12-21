@@ -1,0 +1,24 @@
+[package]
+name = "limine-bootsmith"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "Read, edit, and deploy Limine boot configurations"
+
+[dependencies]
+limine-bootsmith-system.workspace = true
+limine-config.workspace = true
+limine-bootsmith-core.workspace = true
+thiserror.workspace = true
+tempfile.workspace = true
+serde.workspace = true
+clap = { version = "4.6.10", features = ["derive"] }
+rustix = { workspace = true, features = ["process"] }
+anstream.workspace = true
+anstyle = "1.0.14"
+serde_json.workspace = true
+miette = { version = "7.6", features = ["fancy-no-syscall"] }
+
+[dev-dependencies]
+hex.workspace = true

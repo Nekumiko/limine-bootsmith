@@ -2,4 +2,4 @@
 * text=auto eol=lf
 
 # Preserve fixture bytes for lossless parsing and upstream comparisons.
-tests/fixtures/** -text !eol
+crates/*/tests/fixtures/** -text !eol

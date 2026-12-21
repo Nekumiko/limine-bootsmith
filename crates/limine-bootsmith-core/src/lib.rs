@@ -5,6 +5,7 @@ pub use limine_config as config;
 mod checksum;
 pub mod deployment;
 pub mod managed;
+pub mod ownership;
 
 mod serde_digest;
 

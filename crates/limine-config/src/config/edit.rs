@@ -245,23 +245,7 @@ impl Editor {
                 continue;
             }
             let text = match line {
-                Line::Header(header) => {
-                    let slashes = header.slashes();
-                    let expanded = header.plus();
-                    let title = header.title();
-                    let separated =
-                        slashes.text_range().end() != title.syntax().text_range().start();
-                    let title = title.to_string();
-                    let separator = if expanded.is_none()
-                        && (title.starts_with(['/', '+']) || (separated && title.starts_with("${")))
-                    {
-                        " "
-                    } else {
-                        ""
-                    };
-                    let plus = if expanded.is_some() { "+" } else { "" };
-                    format!("{}{plus}{separator}{title}", slashes.text())
-                }
+                Line::Header(header) => formatted_header(&header),
                 Line::Option(option) => {
                     let value = option.value();
                     let separator = if value.syntax().text_range().is_empty() {
@@ -1240,4 +1224,21 @@ fn default_indent(parent: &EntryParent) -> &'static str {
         EntryParent::Config(_) => "",
         EntryParent::Entry(_) => ENTRY_OPTION_INDENT,
     }
+}
+
+pub(super) fn formatted_header(header: &EntryHeader) -> String {
+    let slashes = header.slashes();
+    let expanded = header.plus();
+    let title = header.title();
+    let separated = slashes.text_range().end() != title.syntax().text_range().start();
+    let title = title.to_string();
+    let separator = if expanded.is_none()
+        && (title.starts_with(['/', '+']) || (separated && title.starts_with("${")))
+    {
+        " "
+    } else {
+        ""
+    };
+    let plus = if expanded.is_some() { "+" } else { "" };
+    format!("{}{plus}{separator}{title}", slashes.text())
 }

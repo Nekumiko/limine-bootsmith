@@ -77,6 +77,13 @@ path before rebooting.
 ## Manual hook setup
 
 For a source installation, first [install Limine manually](../../docs/guide.md#manual-installation).
+Manual `update` and package hooks share installation state, locking and
+publication. Removing the hooks leaves manual updates available. The 95 and
+96 hooks use `hook update-menu` to reconcile removals and refresh discovered
+entries and the loader. Restoring a missing owned menu requires complete
+inventory and a full build. Use `menu list` and `menu backup list` to inspect
+the result. Leave `LIMINE_BOOTSMITH_OUTPUT_DIR` unset for package transactions.
+
 The wrapper calls `/usr/bin/limine-bootsmith`. Install the matching CLI there
 and the executable wrapper in `/usr/share/libalpm/scripts`. Install
 `90-mkinitcpio-install.hook` in `/etc/pacman.d/hooks` and the other three

@@ -40,14 +40,14 @@ If you already use Limine, these commands show which menu Bootsmith found,
 its entries and the selected default. Both are read-only.
 
 ```sh
-sudo limine-bootsmith check
-sudo limine-bootsmith list
+sudo limine-bootsmith menu check
+sudo limine-bootsmith menu list
 ```
 
 For a standalone file, specify the target explicitly.
 
 ```sh
-limine-bootsmith check --config ./limine.conf --target UEFI/x86-64/x86-64
+limine-bootsmith config check ./limine.conf --target UEFI/x86-64/x86-64
 ```
 
 A successful check covers syntax and boot settings. You still need a boot
@@ -84,7 +84,7 @@ first time. For automatic updates after kernel upgrades, see
 | [Preview removal of unpinned history and unused files](docs/guide.md#cleanup) | `sudo limine-bootsmith cleanup --all --dry-run --details` |
 | [Replace the menu and prune history](docs/guide.md#cleanup) | `sudo limine-bootsmith reset --prune` |
 | Refresh checksums and enrollment | `sudo limine-bootsmith refresh` |
-| Inspect an entry by its path from `list` | `sudo limine-bootsmith show 'CachyOS/linux-cachyos'` |
+| Inspect an entry by its path from `list` | `sudo limine-bootsmith menu show 'CachyOS/linux-cachyos'` |
 
 ## Configuration
 
@@ -100,6 +100,8 @@ Run `sudo limine-bootsmith update` to apply the change.
 
 - [Choose generators and configure kernel builds](packaging/arch/README.md#kernel-and-menu-settings)
 - [Customize the menu and add entries](docs/guide.md#configuration)
+- [Format a file or installed menu](docs/guide.md#formatting)
+- [Inspect and restore menu backups](docs/guide.md#menu-backups)
 - [Manage backups and unused files](docs/guide.md#cleanup)
 - [Recover an interrupted installation](docs/guide.md#recovery)
 
@@ -107,6 +109,10 @@ Run `sudo limine-bootsmith update` to apply the change.
 
 - [limine-config](crates/limine-config) parses and edits menus while preserving comments and formatting.
 - [limine-bootsmith-core](crates/limine-bootsmith-core) verifies and deploys boot artifacts from a [build manifest](crates/limine-bootsmith-core/tests/producer.rs#L124-L137).
+- [limine-bootsmith-system](crates/limine-bootsmith-system) binds host deployments and runs builds, updates and recovery through typed requests.
+
+Run `cargo test` at the workspace root to test all four packages. To install
+the executable from source, run `cargo install --locked --path crates/limine-bootsmith`.
 
 ## License
 

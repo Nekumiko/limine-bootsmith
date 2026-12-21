@@ -6,6 +6,7 @@ use std::process::Command;
 use super::disk::VolumeIdentity;
 use super::efi::{EfiSigner, run};
 use super::publish::*;
+use super::retention::BackupState;
 use super::{DiskResolver, EspIdentity, hash_bytes, hash_file};
 use crate::config::semantic::{
     Architecture, AuthoredDigest, Blake2bDigest, BootTarget, EntryKind, FileOccurrence, FileRole,
@@ -588,6 +589,7 @@ impl LockedConfig {
             name,
             old,
             old_image,
+            BackupState::Committed,
             &mut NoObserver,
         )
         .unwrap();
@@ -596,6 +598,7 @@ impl LockedConfig {
             name,
             next,
             next_image,
+            BackupState::Staged,
             &mut NoObserver,
         )
         .unwrap();
@@ -863,12 +866,28 @@ impl LockedConfig {
         }
     }
 
+    pub(super) fn commit_pair(
+        &self,
+        pair: Pair,
+        observer: &mut impl PublishObserver,
+    ) -> Result<(), PublishError> {
+        let directory = self.backup_path(pair.digest(), false, false)?;
+        self.remember_backup(
+            &directory,
+            pair.digest(),
+            false,
+            BackupState::Committed,
+            observer,
+        )
+    }
+
     fn store_pair(
         &self,
         pair: Pair,
         filename: &str,
         config: &[u8],
         binary: &[u8],
+        state: BackupState,
         observer: &mut impl PublishObserver,
     ) -> Result<(), PublishError> {
         let directory = self.backup_path(pair.digest(), false, true)?;
@@ -886,7 +905,7 @@ impl LockedConfig {
                     self.volume.file(&path)?.sync_all()?;
                 }
                 sync_directory(&self.volume, store, PublishStep::RollbackSynced, observer)?;
-                return self.remember_backup(&directory, pair.digest(), false, observer);
+                return self.remember_backup(&directory, pair.digest(), false, state, observer);
             }
             Err(error) if error.kind() == io::ErrorKind::NotFound => {}
             Err(error) => return Err(error.into()),
@@ -908,12 +927,11 @@ impl LockedConfig {
                 observer,
             )?;
         }
-        self.remember_backup(&directory, pair.digest(), false, observer)?;
+        self.remember_backup(&directory, pair.digest(), false, state, observer)?;
         self.volume.rename_noreplace(&staging, &directory)?;
         let _ = temp.keep();
         super::publish::observe(PublishStep::RollbackNamed, &directory, observer)?;
-        sync_directory(&self.volume, store, PublishStep::RollbackSynced, observer)?;
-        self.remember_backup(&directory, pair.digest(), false, observer)
+        sync_directory(&self.volume, store, PublishStep::RollbackSynced, observer)
     }
 }
 
@@ -1018,9 +1036,23 @@ impl ValidatedConfig<'_> {
             && let Some(bytes) = self.before.bytes
             && old == Pair::new(bytes, &self.old_image)
         {
-            lock.store_pair(old, filename, bytes, &self.old_image, observer)?;
+            lock.store_pair(
+                old,
+                filename,
+                bytes,
+                &self.old_image,
+                BackupState::Committed,
+                observer,
+            )?;
         }
-        lock.store_pair(new, filename, self.updated.as_bytes(), &image, observer)?;
+        lock.store_pair(
+            new,
+            filename,
+            self.updated.as_bytes(),
+            &image,
+            BackupState::Staged,
+            observer,
+        )?;
         if !marked {
             write_atomic(
                 &lock.volume,
@@ -1228,6 +1260,7 @@ impl JournaledPublication<'_> {
                 observer,
             )?;
         }
+        lock.commit_pair(pair, observer)?;
         lock.verify_volume()?;
         lock.volume.unlink(&lock.journal_path(), false)?;
         sync_directory(

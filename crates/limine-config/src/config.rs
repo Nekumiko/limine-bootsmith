@@ -16,6 +16,8 @@
 mod ast;
 pub mod check;
 mod edit;
+mod format;
+pub use format::FormatError;
 mod expand;
 mod parser;
 pub mod semantic;

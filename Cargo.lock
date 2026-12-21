@@ -417,15 +417,14 @@ dependencies = [
  "clap",
  "hex",
  "limine-bootsmith-core",
+ "limine-bootsmith-system",
  "limine-config",
  "miette",
- "proptest",
  "rustix",
  "serde",
  "serde_json",
  "tempfile",
  "thiserror",
- "toml",
 ]
 
 [[package]]
@@ -445,10 +444,28 @@ dependencies = [
 ]
 
 [[package]]
+name = "limine-bootsmith-system"
+version = "0.4.0"
+dependencies = [
+ "anstream",
+ "hex",
+ "limine-bootsmith-core",
+ "limine-config",
+ "proptest",
+ "rustix",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "thiserror",
+ "toml",
+]
+
+[[package]]
 name = "limine-config"
 version = "0.4.0"
 dependencies = [
  "hex",
+ "proptest",
  "rowan",
  "thiserror",
 ]

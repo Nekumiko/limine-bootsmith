@@ -31,6 +31,11 @@ impl<'a> MacroContext<'a> {
         }
     }
 
+    // Built-in values are nonempty tokens without Limine syntax delimiters.
+    pub(super) fn syntax_only() -> Self {
+        Self::new("x", "x", "x")
+    }
+
     pub fn with_max_output_bytes(mut self, max_output_bytes: usize) -> Self {
         self.max_output_bytes = max_output_bytes;
         self

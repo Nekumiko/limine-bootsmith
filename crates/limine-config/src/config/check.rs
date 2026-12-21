@@ -204,9 +204,7 @@ pub fn check<'a>(source: &'a [u8], mode: CheckMode<'_>) -> CheckReport<'a> {
 }
 
 fn check_syntax(prepared: &ExpansionSource<'_>, findings: &mut Findings<'_>) {
-    // Supported built-in values are nonempty tokens with no Limine syntax
-    // delimiters. A neutral token preserves their effect on line structure.
-    let expanded = match prepared.expand(&MacroContext::new("x", "x", "x")) {
+    let expanded = match prepared.expand(&MacroContext::syntax_only()) {
         Ok(expanded) => expanded,
         Err(failure) => {
             findings.add(expansion_finding(failure));

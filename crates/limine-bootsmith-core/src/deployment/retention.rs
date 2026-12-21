@@ -17,7 +17,9 @@ use super::{DeploymentContext, ReferenceCoverage, RetainedConfig, enrolled_diges
 use crate::config::semantic::Blake2bDigest;
 use crate::managed::MachineId;
 
+mod history;
 mod producer;
+pub use history::{BackupHistory, BackupRecord, backup_history};
 
 pub(super) const REPAIR_DIGEST: &str = "before-repair.digest";
 
@@ -276,13 +278,40 @@ const ORDER: &str = ".order.toml";
 struct BackupOrder {
     generations: BTreeMap<String, Generation>,
 }
-#[derive(Deserialize, Serialize)]
+#[derive(Deserialize, Serialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 struct Generation {
     rank: u64,
     #[serde(with = "crate::serde_digest")]
     digest: Blake2bDigest,
     plain: bool,
+    state: BackupState,
+}
+
+#[derive(Clone, Copy, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub(super) enum BackupState {
+    Committed,
+    /// Indexed for recovery, but never published. Has no publication rank.
+    Staged,
+}
+
+impl Generation {
+    fn verify_pair(
+        &self,
+        bytes: &[u8],
+        image: &[u8],
+    ) -> Result<super::enrollment::Pair, PublishError> {
+        let pair = super::enrollment::Pair::new(bytes, image);
+        let embedded = enrolled_digest(image)?;
+        // The outgoing loader at first enrollment still has an empty digest.
+        if pair.digest() != self.digest
+            || (embedded != pair.config && embedded != Blake2bDigest::from_bytes([0; 64]))
+        {
+            return Err(PublishError::InvalidEnrollment);
+        }
+        Ok(pair)
+    }
 }
 
 impl BackupOrder {
@@ -423,6 +452,7 @@ impl LockedConfig {
         directory: &Path,
         digest: Blake2bDigest,
         plain: bool,
+        state: BackupState,
         observer: &mut impl PublishObserver,
     ) -> Result<(), PublishError> {
         let store = directory.parent().expect("backup store");
@@ -431,19 +461,40 @@ impl LockedConfig {
             .and_then(|name| name.to_str())
             .expect("backup name");
         let mut order = BackupOrder::read(&self.volume, store)?;
-        let newest = order.generations.values().map(|g| g.rank).max();
-        if newest.is_some() && order.generations.get(name).map(|g| g.rank) == newest {
-            return Ok(());
-        }
-        let next = newest.unwrap_or(0).checked_add(1).ok_or_else(|| {
-            PublishError::Configuration("backup order has reached its limit".into())
-        })?;
+        let existing = order.generations.get(name);
+        let rank = if state == BackupState::Staged {
+            // Reusing a retained pair must not change its earlier publication rank.
+            if existing.is_some() {
+                return Ok(());
+            }
+            0
+        } else {
+            let newest = order
+                .generations
+                .values()
+                .map(|g| g.rank)
+                .max()
+                .unwrap_or(0);
+            if existing.is_some_and(|g| g.state == state && g.rank == newest && newest != 0) {
+                // A retry can observe the promoted rank before its directory sync.
+                return sync_directory(
+                    &self.volume,
+                    store,
+                    PublishStep::BackupOrderSynced,
+                    observer,
+                );
+            }
+            newest.checked_add(1).ok_or_else(|| {
+                PublishError::Configuration("backup order has reached its limit".into())
+            })?
+        };
         order.generations.insert(
             name.into(),
             Generation {
-                rank: next,
+                rank,
                 digest,
                 plain,
+                state,
             },
         );
         order.write(&self.volume, store, observer)
@@ -452,6 +503,15 @@ impl LockedConfig {
     pub(super) fn store_plain_backup(
         &self,
         bytes: &[u8],
+        observer: &mut impl PublishObserver,
+    ) -> Result<PathBuf, PublishError> {
+        self.store_plain_copy(bytes, BackupState::Committed, observer)
+    }
+
+    pub(super) fn store_plain_copy(
+        &self,
+        bytes: &[u8],
+        state: BackupState,
         observer: &mut impl PublishObserver,
     ) -> Result<PathBuf, PublishError> {
         let digest = super::hash_bytes(bytes);
@@ -465,6 +525,7 @@ impl LockedConfig {
                     return Err(PublishError::Collision(path));
                 }
                 self.volume.file(&path)?.sync_all()?;
+                self.remember_backup(&directory, digest, true, state, observer)?;
             }
             Err(error) if error.kind() == io::ErrorKind::NotFound => {
                 let parent = self.volume.directory(store)?;
@@ -480,14 +541,13 @@ impl LockedConfig {
                     super::publish::rollback_steps(),
                     observer,
                 )?;
-                self.remember_backup(&directory, digest, true, observer)?;
+                self.remember_backup(&directory, digest, true, state, observer)?;
                 self.volume.rename_noreplace(&staging, &directory)?;
                 let _ = temp.keep();
             }
             Err(error) => return Err(error.into()),
         }
         sync_directory(&self.volume, store, PublishStep::RollbackSynced, observer)?;
-        self.remember_backup(&directory, digest, true, observer)?;
         Ok(path)
     }
 
@@ -1353,14 +1413,7 @@ impl RetentionScan<'_> {
                 }
                 let bytes = self.volume.read(&config)?;
                 let image = self.volume.read(&binary)?;
-                let generation = super::enrollment::Pair::new(&bytes, &image);
-                let embedded = enrolled_digest(&image)?;
-                if generation.digest() != entry.digest
-                    || (embedded != generation.config
-                        && embedded != Blake2bDigest::from_bytes([0; 64]))
-                {
-                    return Err(PublishError::InvalidEnrollment);
-                }
+                let generation = entry.verify_pair(&bytes, &image)?;
                 (
                     generation.config == active_config_hash
                         && generation.binary == *active_image_hash,

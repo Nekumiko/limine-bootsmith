@@ -44,7 +44,8 @@ pub use publish::{
     preview_reset_publication, preview_state, require_no_pending_enrollment,
 };
 pub use retention::{
-    PruneReport, RetentionPolicy, StorageFile, StorageReport, preview_prune, storage,
+    BackupHistory, BackupRecord, PruneReport, RetentionPolicy, StorageFile, StorageReport,
+    backup_history, preview_prune, storage,
 };
 pub use volume::{EspIdentity, verify_esp_volume};
 

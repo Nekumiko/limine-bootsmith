@@ -10,3 +10,6 @@ description = "Lossless parsing, semantic inspection, and editing of Limine boot
 thiserror.workspace = true
 rowan = "0.17.0"
 hex.workspace = true
+
+[dev-dependencies]
+proptest.workspace = true

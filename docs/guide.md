@@ -4,7 +4,7 @@
 
 ## Inspect and edit a config
 
-On an installed system, run `limine-bootsmith check` or `limine-bootsmith list`.
+On an installed system, run `limine-bootsmith menu check` or `limine-bootsmith menu list`.
 Bootsmith looks for its installation record, then direct firmware evidence,
 then the standard loader layout. It searches for a sibling menu first.
 Use `--boot-root` and `--efi-loader` for another mounted layout. Checking a
@@ -12,9 +12,9 @@ menu writes no deployment state and requires no kernel generator. To check
 a separate file, specify its target explicitly.
 
 ```sh
-limine-bootsmith check --config ./limine.conf --target UEFI/x86-64/x86-64
-limine-bootsmith list --config ./limine.conf --target UEFI/x86-64/x86-64
-limine-bootsmith show 'Arch Linux/linux' --config ./limine.conf --target UEFI/x86-64/x86-64
+limine-bootsmith config check ./limine.conf --target UEFI/x86-64/x86-64
+limine-bootsmith config list ./limine.conf --target UEFI/x86-64/x86-64
+limine-bootsmith config show ./limine.conf 'Arch Linux/linux' --target UEFI/x86-64/x86-64
 ```
 
 `check` expands macros and applies static rules for the selected boot target
@@ -30,8 +30,48 @@ use the same `--settings` file for both commands. The `edit` command rejects
 with a manual entry from that menu.
 
 ```sh
-limine-bootsmith --settings ./settings.toml list
-limine-bootsmith --settings ./settings.toml edit 'Rescue' --title 'Rescue Linux' --dry-run
+limine-bootsmith menu list --settings ./settings.toml
+limine-bootsmith menu edit --settings ./settings.toml 'Rescue' --title 'Rescue Linux' --dry-run
+```
+
+Only `--color` and `--json` apply globally. Put deployment and build options
+after the command, as in `update --settings ./settings.toml --jobs 2`.
+Use `menu order` to move an entry. Use `menu default` and `menu timeout`
+to change the default or the countdown.
+
+### Formatting
+
+**Use `menu fmt` for installed menus.** A standalone file path cannot prove
+that a loader does not use it. The `config` commands never check firmware,
+load deployment settings or renew enrollment. Editing a live file directly
+can prevent boot. In-place changes reject symlinks, hard links, files under
+`/boot` or `/efi`, and recognizable Bootsmith state or deployment trees.
+They replace a regular file atomically after checking its identity and contents.
+
+```sh
+limine-bootsmith config fmt --check ./limine.conf
+limine-bootsmith config fmt --stdout - < ./limine.conf
+limine-bootsmith config fmt ./limine.conf
+sudo limine-bootsmith menu fmt --check
+sudo limine-bootsmith menu fmt
+```
+
+Formatting preserves comments, line endings, generated sections and macro
+definitions. Ambiguous macro-generated lines retain their spacing. Both
+`fmt --check` commands exit 0 for unchanged input, 1 for formatting differences
+and 2 on error. A deployed change can affect measured boot. Bootsmith keeps
+the installed loader version, renews enrollment and signing when required,
+and updates the managed fallback with the menu. It skips publication when
+the formatted bytes already match.
+
+For offline edits use Limine URIs and specify the boot target. Replace the
+file with `-` and add `--dry-run` to read stdin and print the edited document.
+The settings section stays protected even without a settings file.
+
+```sh
+limine-bootsmith config add ./limine.conf Rescue --target UEFI/x86-64/x86-64 --kernel 'boot():/rescue'
+limine-bootsmith config edit ./limine.conf Rescue --target UEFI/x86-64/x86-64 --title Backup
+limine-bootsmith config remove ./limine.conf Backup --target UEFI/x86-64/x86-64
 ```
 
 ## Install Limine
@@ -131,6 +171,12 @@ firmware policy is disabled or unreadable. UKI builds use the enrollment
 signer by default. Configure `[uki_signing]` to use a separate key pair.
 
 ## Update an installation
+
+Use `limine-bootsmith deploy ./linux.toml --settings ./settings.toml` when a
+producer has already built the artifacts and supplied a manifest. This checks
+and publishes those inputs without generating kernels. Use `update` for a full
+host build. Manual updates and Arch hooks use the same deployment state and
+lock, so enabling or removing the hooks requires no mode change.
 
 Bootsmith can discover the running loader on a direct UEFI boot with Limine
 12.11 or a later 12.x release. `BootCurrent` must point to the running Limine
@@ -323,6 +369,38 @@ files held because menu coverage is incomplete and files that failed verificatio
 Missing files contribute zero bytes. A shared file has multiple references.
 Use `cleanup --all --dry-run --details` to preview a one-time purge.
 
+## Menu backups
+
+Use the full ID from the selected deployment’s history. The list shows
+published backups newest first and marks active config matches, pins,
+staged candidates and verification failures. `show` preserves the saved bytes.
+If the active menu is missing or unreadable, `list` and `show` still work
+and report a warning. The diff goes from the active menu to the saved menu.
+These inspections are read-only.
+
+```sh
+sudo limine-bootsmith menu backup list
+sudo limine-bootsmith menu backup show "$id"
+sudo limine-bootsmith menu backup diff "$id"
+sudo limine-bootsmith menu backup restore "$id"
+```
+
+Alternatively, `sudo limine-bootsmith menu backup restore --previous`
+selects the newest verified, published config with different bytes. It skips
+staged candidates. Ambiguous order or an unverifiable published candidate
+stops selection. After an interrupted switch, inspect the recovery result
+before selecting again. Retry with the reported ID because another successful
+`--previous` can undo the first restore.
+
+Restore checks the saved config, referenced files and visible firmware
+entries. It requires each firmware name to match a unique option and checks
+any recorded fingerprint. It preserves the outgoing menu under the
+[retention policy](#cleanup) and keeps the installed loader version. It
+renews enrollment and signing when required. It never restores an old
+executable or rebuilds a kernel. Settings and installed packages stay
+unchanged, so a later update can regenerate settings-owned entries.
+`maintenance recover --restore-previous` applies only to a pending switch.
+
 ## Cleanup
 
 `cleanup` rotates ESP backups under `backups/` in the installation state
@@ -401,7 +479,7 @@ reported problem and retry `cleanup --all` with the same settings.
 ```sh
 export LIMINE_BOOTSMITH_OUTPUT_DIR="$PWD/bootsmith-test"
 limine-bootsmith reset
-limine-bootsmith list
+limine-bootsmith menu list
 limine-bootsmith update --dry-run
 ```
 
@@ -413,7 +491,9 @@ Put any files referenced by `boot():` paths in the test `boot` directory.
 Create that subdirectory first if you want to run `reset --dry-run` before
 the first publication. `reset` runs the configured generator and its hooks as
 local processes with their usual system inputs. Unset the variable to return to
-the installed boot volume.
+the installed boot volume. Menu inspection, backups, restore and cleanup
+also use the local destination. Installation, hooks and snapshot callbacks
+reject local output. An invalid local destination stops the command.
 
 ## Configuration
 

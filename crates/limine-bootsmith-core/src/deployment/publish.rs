@@ -1237,6 +1237,33 @@ impl LockedConfig {
         Ok((document, recovered))
     }
 
+    /// Finish any pending switch and verify the current publication mode.
+    /// Formatting and restoring a config cannot initiate loader enrollment.
+    pub fn begin_config_edit(
+        &self,
+        mode: &PublicationMode<'_>,
+        context: DeploymentContext<'_>,
+        observer: &mut impl PublishObserver,
+    ) -> Result<(Document, Option<PublishReport>), PublishError> {
+        self.verify_deployment_volume(context)?;
+        if matches!(mode, PublicationMode::Install(_)) {
+            return Err(PublishError::Configuration(
+                "a config edit cannot install a loader".into(),
+            ));
+        }
+        let recovery = self.finish_pending(mode, observer)?;
+        let document = self.read()?;
+        if let PublicationMode::Enrolled { binary, .. } = mode {
+            let (_, _, digest) = self.active_enrollment(binary, &document.to_string())?;
+            if digest == Blake2bDigest::from_bytes([0; 64]) {
+                return Err(PublishError::InvalidEnrollment);
+            }
+        } else {
+            self.check_plain_mode(context)?;
+        }
+        Ok((document, recovery))
+    }
+
     pub fn finish_pending(
         &self,
         mode: &PublicationMode<'_>,
@@ -1440,6 +1467,29 @@ impl LockedConfig {
         verify_plain_loaders(&self.volume, &self.boot, &self.config, Some(context))
     }
 
+    /// Complete a possibly interrupted rename without rebuilding the loader.
+    pub fn sync_unchanged_config(
+        &self,
+        before: &Document,
+        observer: &mut impl PublishObserver,
+    ) -> Result<(), PublishError> {
+        self.ensure_snapshot(&before.to_string())?;
+        self.sync_config_directory(observer)
+    }
+
+    fn sync_config_directory(
+        &self,
+        observer: &mut impl PublishObserver,
+    ) -> Result<(), PublishError> {
+        sync_directory(
+            &self.volume,
+            &self.directory,
+            PublishStep::ConfigSynced,
+            observer,
+        )?;
+        self.verify_volume()
+    }
+
     pub(super) fn ensure_snapshot(&self, before: &str) -> Result<(), PublishError> {
         self.verify_volume()?;
         if self.read_source()? != before {
@@ -1589,13 +1639,7 @@ impl LockedConfig {
         if before.bytes == Some(updated.as_bytes()) {
             // A previous attempt can have stopped immediately after the config
             // rename. Complete that directory barrier on a byte-identical retry.
-            sync_directory(
-                &self.volume,
-                &self.directory,
-                PublishStep::ConfigSynced,
-                observer,
-            )?;
-            self.verify_volume()?;
+            self.sync_config_directory(observer)?;
             return Ok(report);
         }
 
@@ -1620,13 +1664,7 @@ impl LockedConfig {
             PublishStep::ConfigNamed,
             observer,
         )?;
-        sync_directory(
-            &self.volume,
-            &self.directory,
-            PublishStep::ConfigSynced,
-            observer,
-        )?;
-        self.verify_volume()?;
+        self.sync_config_directory(observer)?;
         report.config_changed = true;
         Ok(report)
     }

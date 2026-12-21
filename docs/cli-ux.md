@@ -8,7 +8,7 @@ achieve. The same problem can deserve different outcomes in different commands.
 
 | Invocation | Expected outcome |
 | --- | --- |
-| `check`, `list`, `show` | Find and explain the menu without changing it or requiring a working build environment. Make paths from `list` usable verbatim as selectors. |
+| `menu check`, `menu list`, `menu show` | Find and explain the menu without changing it or requiring a working build environment. Make paths from `list` usable verbatim as selectors. |
 | `install` | Install and verify the loader and menu, register Bootsmith first in UEFI boot order, and preserve the relative order of other entries and any one-time boot choice. |
 | `update` | Bring installed kernels and the menu up to date. Repair missing managed files, preserve manual entries and the selected default where valid, and renew checksums and enrollment as needed. |
 | `rebuild linux-lts` | Rebuild that kernel and publish the changes needed to use it. Leave unrelated kernels alone. |
@@ -91,7 +91,7 @@ Warning: Could not remove one expired backup. Retry with limine-bootsmith cleanu
 
 Keep stdout machine-readable with `--json`. Include structured warnings and
 affected items so automation can distinguish incomplete work from advice
-without parsing prose. Keep strict checks such as `check --warnings-as-errors`
+without parsing prose. Keep strict checks such as `menu check --warnings-as-errors`
 opt-in. Color must never carry meaning alone.
 
 Help should name the default action and any surprising side effects.
@@ -101,14 +101,14 @@ A preview that skips generators cannot promise successful builds.
 
 ## First changes to consider
 
-1. [Update result handling](../src/cli.rs) currently counts every cleanup
+1. [Update result handling](../crates/limine-bootsmith/src/cli.rs) currently counts every cleanup
    failure toward partial failure. Separate harmless post-publication retention
    failures from errors affecting requested work or safe recovery. Test the
    same pruning failure under update, hook maintenance and explicit cleanup.
-2. [Command help](../src/cli/args.rs) describes update as building kernel
+2. [Command help](../crates/limine-bootsmith/src/cli/args.rs) describes update as building kernel
    entries. Mention automatic first installation and managed loader repair.
    Explain that reset saves and replaces the menu.
-3. [Result rendering](../src/cli/output.rs) prints general warnings to stderr.
+3. [Result rendering](../crates/limine-bootsmith/src/cli/output.rs) prints general warnings to stderr.
    Include them in the versioned JSON result too. Test exit status, stdout
    and stderr together for success, warnings, partial publication and errors.
 
@@ -119,5 +119,5 @@ interruption. Assert which files changed and which survived.
 
 See the [user guide](guide.md), [Arch hook lifecycle](../packaging/arch/README.md),
 [hook wrapper](../packaging/arch/limine-bootsmith-hook), [build and publication
-logic](../src/arch.rs), [optional discovery](../src/cli/boot_options.rs) and
-[CLI integration tests](../tests/cli.rs) for the current behavior.
+logic](../crates/limine-bootsmith-system/src/arch.rs), [optional discovery](../crates/limine-bootsmith-system/src/application/boot_options.rs) and
+[CLI integration tests](../crates/limine-bootsmith/tests/cli.rs) for the current behavior.
