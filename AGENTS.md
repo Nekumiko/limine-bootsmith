@@ -27,6 +27,11 @@ See [CLI UX guidelines](docs/cli-ux.md) for examples and test cases.
 8. **Design writes for recovery.** Make interrupted transitions recognizable and safe to resume or reverse. Test failure and retry at durability boundaries.
 9. **Make guarantees explicit at boundaries.** Encode safety assumptions in validated types or explicit state, or check them where the operation depends on them.
 
+## Rust formatting
+
+Use `./scripts/fmt` to format the workspace with nightly rustfmt. Run
+`./scripts/fmt --check` to check formatting without writing files.
+
 ## What to commit
 
 Keep implementation plans, design proposals, drafts, and scratch notes local.
