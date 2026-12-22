@@ -410,7 +410,7 @@ checksum = "8cccbe505377e09edd634cc071be482879f2a2c6e8503a71693da34dba924308"
 
 [[package]]
 name = "limine-bootsmith"
-version = "0.4.0"
+version = "0.5.0"
 dependencies = [
  "anstream",
  "anstyle",
@@ -429,7 +429,7 @@ dependencies = [
 
 [[package]]
 name = "limine-bootsmith-core"
-version = "0.4.0"
+version = "0.5.0"
 dependencies = [
  "blake2",
  "flate2",
@@ -445,7 +445,7 @@ dependencies = [
 
 [[package]]
 name = "limine-bootsmith-system"
-version = "0.4.0"
+version = "0.5.0"
 dependencies = [
  "anstream",
  "hex",
@@ -462,7 +462,7 @@ dependencies = [
 
 [[package]]
 name = "limine-config"
-version = "0.4.0"
+version = "0.5.0"
 dependencies = [
  "hex",
  "proptest",
