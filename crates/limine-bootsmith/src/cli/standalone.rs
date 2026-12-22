@@ -50,42 +50,84 @@ pub fn run(args: &Invocation, path: &Path) -> Outcome<ResultOutput> {
     };
     let document = Document::parse(&source)?;
     let target = || args.target.ok_or("supply --target FIRMWARE/CPU/LOADER");
+    let mut warnings = Vec::new();
     let candidate = match command {
         Operation::List(_) => return inspect_list(&document.semantic(target()?)?),
         Operation::Show { selection, .. } => {
             return inspect_entry(&document.semantic(target()?)?, selection, None);
         }
         Operation::Format { .. } => limine_bootsmith_core::ownership::format(&document, &[])?,
-        _ => app::offline(command, &document, target()?)?,
+        _ => {
+            let (candidate, notes) = app::offline(command, &document, &args.edit_targets)?;
+            warnings.extend(notes);
+            candidate
+        }
+    };
+    let mut changes = Vec::new();
+    if !args.edit_targets.is_empty() {
+        let authored = diff(&source, &candidate.to_string());
+        if authored
+            .lines()
+            .any(|line| line.starts_with('-') && line.contains("${"))
+        {
+            warnings.push("Replacing a macro expression changes the shared source for every target, including targets outside this check.".into());
+        }
+        if args.edit_targets.len() > 1 {
+            for &target in &args.edit_targets {
+                let before = document.semantic(target)?;
+                let after = candidate.semantic(target)?;
+                let effect = diff(before.expanded_text(), after.expanded_text());
+                changes.push(json!({"target":target.to_string(),"diff":effect}));
+                if !effect.is_empty() {
+                    let summary = effect
+                        .lines()
+                        .filter(|line| {
+                            line.starts_with(['-', '+'])
+                                && !line.starts_with("---")
+                                && !line.starts_with("+++")
+                        })
+                        .collect::<Vec<_>>()
+                        .join(" ");
+                    warnings.push(format!("Shared edit on {target}: {summary}"));
+                }
+            }
+        }
     }
-    .to_string();
+    let candidate = candidate.to_string();
     let changed = candidate != source;
+    let finish = |mut out: ResultOutput| {
+        out.warnings = warnings;
+        if !changes.is_empty() {
+            out.data["target_changes"] = json!(changes);
+        }
+        out
+    };
     if args.stdout || stdin && !matches!(command, Operation::Format { .. }) {
-        return Ok(raw(
+        return Ok(finish(raw(
             candidate.clone(),
             json!({"candidate_config":candidate,"would_change":changed}),
-        ));
+        )));
     }
     if matches!(command, Operation::Format { check: true }) {
         return Ok(check(changed));
     }
     if !write {
-        return Ok(ResultOutput::new(
+        return Ok(finish(ResultOutput::new(
             diff(&source, &candidate),
             json!({"candidate_config":candidate,"would_change":changed}),
-        ));
+        )));
     }
     if changed {
         replace(path, original.unwrap(), &source, &candidate)?
     }
-    Ok(ResultOutput::new(
+    Ok(finish(ResultOutput::new(
         if changed {
             "Updated config"
         } else {
             "Already current"
         },
         json!({"changed":changed}),
-    ))
+    )))
 }
 
 fn replace(path: &Path, original: File, before: &str, after: &str) -> Outcome<()> {

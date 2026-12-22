@@ -235,12 +235,38 @@ impl Request {
         mutate(self, settings, input)
     }
 }
+// Only NeedsTargets phases require input. Read the entire stream before
+// changing the queue so that an I/O failure cannot commit a partial list.
+fn required_targets(
+    mut input: impl io::BufRead,
+    phase: &str,
+) -> io::Result<std::io::Cursor<String>> {
+    let mut targets = String::new();
+    let failure = |reason: &str| {
+        let action = if phase == "capture-removals" {
+            "Check pacman target delivery and retry the transaction"
+        } else {
+            "Packages have changed. Run limine-bootsmith update before rebooting"
+        };
+        io::Error::other(format!(
+            "hook {phase} could not read package targets ({reason}). {action}"
+        ))
+    };
+    input
+        .read_to_string(&mut targets)
+        .map_err(|error| failure(&error.to_string()))?;
+    if targets.trim().is_empty() {
+        return Err(failure("empty input"));
+    }
+    Ok(io::Cursor::new(targets))
+}
 fn capture_removals(
     settings: &Settings,
     input: impl io::BufRead,
     inventory: impl FnOnce(&Path) -> Result<KernelInventory, UpdateError>,
 ) -> Outcome<ResultData> {
     let lock = settings.lock()?;
+    let input = required_targets(input, "capture-removals")?;
     let hook = settings.hook.as_ref().expect("hook defaults");
     let machine = hook.machine()?;
     let inventory = inventory(&hook.modules)?;
@@ -654,6 +680,18 @@ fn publish_request(
                 output
             }
         };
+        let text = plan.candidate().to_string();
+        let report = limine_config::check::check(
+            text.as_bytes(),
+            limine_config::check::CheckMode::Semantic(scope.targets()),
+        );
+        if report
+            .diagnostics
+            .iter()
+            .any(|d| d.finding.code == "autoboot_unavailable")
+        {
+            result.warnings.push("Automatic boot is unavailable. Select a bootable entry with limine-bootsmith menu default ENTRY".into());
+        }
         result.generation = Some(plan.generation().to_string());
         result.summary = Some(plan.summary().clone());
         return Ok(result.into());
@@ -665,6 +703,7 @@ fn publish_request(
         &settings.assets,
     );
     let EditResult {
+        warnings,
         candidate,
         implicit_default_changed,
     } = match operation {
@@ -685,7 +724,15 @@ fn publish_request(
             }
             candidate.into()
         }
-        Operation::Refresh(args) => checksums::refresh(&document, context, target, args)?.into(),
+        Operation::Refresh(args) => checksums::refresh(
+            &document,
+            context,
+            target,
+            args,
+            &ManagedDigests::read(&settings.boot, &settings.config)?,
+            &mut files.dependencies,
+        )?
+        .into(),
         _ => edit(operation, &document, &mut files, target)?,
     };
     let request = PublicationRequest {
@@ -711,7 +758,9 @@ fn publish_request(
         } else {
             lock.prepare(request)?
         };
-        let mut report = prepared.apply(&mut NoObserver)?;
+        let mut report = prepared
+            .with_dependencies(files.dependencies)
+            .apply(&mut NoObserver)?;
         record_backup_rotation(lock, &mut report.report, context, settings);
         Published::new(Some(report.report), None, recovery)
     } else {
@@ -724,6 +773,7 @@ fn publish_request(
     }
     output.defaults = implicit_default_changed;
     output.warnings.extend(files.warnings);
+    output.warnings.extend(warnings);
     Ok(output.into())
 }
 
@@ -811,15 +861,12 @@ fn discover_entries(
 fn preview_discovered_entries(
     settings: &Settings,
     current: &Document,
-    before: Option<&Document>,
     options: &crate::arch::UpdateOptions,
-    mut deployment: ManifestPublication<'_>,
-    fresh: bool,
     configured: &BootFiles<'_>,
-) -> Outcome<(UpdateCandidate, Vec<String>)> {
+) -> Outcome<(UpdateCandidate, Vec<StagedArtifact>, Vec<String>)> {
     let plan = plan_produced_entries(
         current,
-        deployment.context.scope,
+        configured.context.scope,
         options.additional_entries.iter().map(|batch| {
             (
                 &batch.group,
@@ -834,17 +881,36 @@ fn preview_discovered_entries(
         plan.candidate(),
         &options.menu_update.default_entry,
     )?;
-    let mut candidate = finish_menu(settings, &menu, current, configured, plan.artifacts())?;
+    let candidate = finish_menu(settings, &menu, current, configured, plan.artifacts())?;
     let artifacts = plan
         .artifacts()
         .iter()
         .chain(&candidate.assets)
         .cloned()
         .collect::<Vec<_>>();
+    let removed_entries = plan
+        .summary()
+        .entries
+        .iter()
+        .filter(|change| change.kind == ChangeKind::Removed)
+        .map(|change| change.key.menu_id())
+        .collect();
+
+    Ok((candidate, artifacts, removed_entries))
+}
+
+fn preview_candidate(
+    settings: &Settings,
+    before: &Document,
+    candidate: &mut UpdateCandidate,
+    artifacts: &[StagedArtifact],
+    mut deployment: ManifestPublication<'_>,
+    fresh: bool,
+) -> Outcome<()> {
     let request = PublicationRequest {
-        before: before.unwrap_or(current),
+        before,
         candidate: &candidate.menu,
-        artifacts: &artifacts,
+        artifacts,
         mode: deployment.mode.reborrow(),
         context: Some(deployment.context),
         minimum_free_bytes: deployment.minimum_free_bytes,
@@ -858,15 +924,7 @@ fn preview_discovered_entries(
     candidate
         .warnings
         .extend(preview(&settings.boot, &settings.config, &request)?.1);
-    let removed_entries = plan
-        .summary()
-        .entries
-        .iter()
-        .filter(|change| change.kind == ChangeKind::Removed)
-        .map(|change| change.key.menu_id())
-        .collect();
-
-    Ok((candidate, removed_entries))
+    Ok(())
 }
 
 fn preview_update(
@@ -957,13 +1015,30 @@ fn preview_update(
         &mut options,
     )?;
 
-    selection.check_menu(&current, deployment.context.scope, &BTreeSet::new())?;
+    let previous = selection.check_menu(&current, deployment.context.scope, &BTreeSet::new())?;
     let queued = crate::arch::preview_removals(
         &settings.boot,
         &settings.config,
         settings.esp.as_ref(),
         options.group.machine(),
     )?;
+    let mut default = default;
+    let removals = selection.removals(
+        &queued,
+        &previous,
+        &current,
+        deployment.context,
+        &mut default,
+    )?;
+    if !removals.keys.is_empty() {
+        options
+            .additional_entries
+            .push(limine_bootsmith_core::manifest::AdditionalEntries {
+                group: options.group.clone(),
+                entries: vec![],
+                removals: removals.keys,
+            });
+    }
     let issues = selection.discovery_issues(&queued);
     let mut blockers = Vec::new();
     let mut builds = Vec::new();
@@ -1006,28 +1081,57 @@ fn preview_update(
     } else {
         default
     };
-    let include_candidate = fresh
+    let include_candidate = removals.default.is_some()
+        || fresh
         || !settings.entries.is_empty()
         || before
             .as_ref()
             .map(entries::has_section)
             .transpose()?
             .unwrap_or(false);
-    let (candidate, removed_entries) = preview_discovered_entries(
-        settings,
-        &current,
-        before.as_ref(),
-        &options,
-        deployment,
-        fresh,
-        &configured,
-    )?;
+    let context = deployment.context;
+    let (mut candidate, artifacts, removed_entries) =
+        preview_discovered_entries(settings, &current, &options, &configured)?;
+    if let Some(old) = removals.default {
+        match crate::arch::reconciliation::choose_replacement(
+            &candidate.menu,
+            options.group.machine(),
+            &inventory,
+            &settings.boot,
+            &settings.config,
+            context,
+            artifacts.iter(),
+        )? {
+            Some((menu, label, _)) => {
+                candidate.menu = menu;
+                warnings.push(format!("Planned replacement for removed default {old}: {label}. Rechecked after building."));
+            }
+            None if builds.iter().any(|build| {
+                build.variant == limine_bootsmith_core::managed::BootVariant::Normal
+            }) =>
+            {
+                warnings.push(format!(
+                    "Replacing removed default {old} requires a verified new build"
+                ));
+            }
+            None => return Err(crate::arch::reconciliation::no_replacement(&old).into()),
+        }
+    }
     if builds.is_empty() {
         validate_update_menu(&candidate.menu, configured.context.scope)?;
     }
+    preview_candidate(
+        settings,
+        before.as_ref().unwrap_or(&current),
+        &mut candidate,
+        &artifacts,
+        deployment,
+        fresh,
+    )?;
     warnings.extend(candidate.warnings);
 
-    let partial = !blockers.is_empty() || !issues.is_empty();
+    let partial = !blockers.is_empty() || !issues.is_empty() || !candidate.damage.is_empty();
+    warnings.extend(candidate.damage);
     warnings.extend(blockers);
     let installation = if settings.initial_installation {
         Some(InstallationPreview {
@@ -1145,9 +1249,22 @@ fn finish_menu(
         .chain(&globals.artifacts)
         .cloned()
         .collect::<Vec<_>>();
-    globals.document = checksums::automatic(&globals.document, context, boot, &artifacts)
-        .map_err(|error| UpdateError::InvalidConfig(error.to_string()))?;
+    let inventory = ManagedDigests::read(boot, configured.location.config)?;
+    let mut damage = Vec::new();
+    let mut dependencies = DigestDependencies::default();
+    globals.document = checksums::automatic(
+        &globals.document,
+        context,
+        boot,
+        &artifacts,
+        &inventory,
+        &mut dependencies,
+        &mut damage,
+    )
+    .map_err(|error| UpdateError::InvalidConfig(error.to_string()))?;
     Ok(UpdateCandidate {
+        dependencies,
+        damage,
         menu: globals.document,
         assets: globals.artifacts,
         warnings: globals.warnings,
@@ -1200,7 +1317,7 @@ fn update_targets(
     input: impl io::BufRead,
 ) -> Outcome<UpdateTargets> {
     let mut targets = match phase {
-        UpdateKind::PackageTargets => read_targets(input, inventory)?,
+        UpdateKind::PackageTargets => read_targets(required_targets(input, "rebuild")?, inventory)?,
         UpdateKind::Build => UpdateTargets {
             request: update_build_request(inventory, package),
             unavailable: BTreeSet::new(),
@@ -1391,7 +1508,8 @@ fn execute_update(
     Ok(ResultData::Updated(Box::new(result), registration))
 }
 pub fn update_complete(result: &UpdateResult) -> bool {
-    result.discovery_issues.is_empty()
+    result.damage.is_empty()
+        && result.discovery_issues.is_empty()
         && result.failures.is_empty()
         && result.unavailable.is_empty()
         && result.cleanup_failures.is_empty()
@@ -1656,6 +1774,29 @@ mod tests {
                     Some(priority)
                 );
             }
+        }
+    }
+
+    #[test]
+    fn needs_targets_rejects_empty_and_interrupted_delivery() {
+        for phase in ["capture-removals", "rebuild"] {
+            for input in ["", "  \n\t"] {
+                let error = required_targets(input.as_bytes(), phase).unwrap_err();
+                assert!(error.to_string().contains(phase));
+            }
+            struct Broken;
+            impl io::Read for Broken {
+                fn read(&mut self, _: &mut [u8]) -> io::Result<usize> {
+                    Err(io::Error::other("broken pipe"))
+                }
+            }
+            let input = io::BufReader::new(io::Read::chain("linux\n".as_bytes(), Broken));
+            assert!(
+                required_targets(input, phase)
+                    .unwrap_err()
+                    .to_string()
+                    .contains("broken pipe")
+            );
         }
     }
 

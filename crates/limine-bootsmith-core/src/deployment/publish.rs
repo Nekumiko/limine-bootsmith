@@ -16,8 +16,8 @@ use super::{
 };
 use crate::config::Document;
 use crate::config::semantic::{
-    Blake2bDigest, BootArgument, BootFilePath, Compression, FileUri, Resource, ResourceRef,
-    UriError, ValidationScope,
+    Blake2bDigest, BootArgument, BootFilePath, Compression, FileRole, FileUri, Resource,
+    ResourceRef, UriError, ValidationScope,
 };
 use crate::managed::{KernelKey, MachineId};
 
@@ -80,6 +80,24 @@ pub struct StagedArtifact {
     compression: Compression,
     pub(super) record: AssetRecord,
     pub(super) origin: Option<Blake2bDigest>,
+}
+
+impl AssetRecord {
+    pub(super) fn matches_kernel(
+        &self,
+        machine: MachineId,
+        key: &KernelKey,
+        role: FileRole,
+    ) -> bool {
+        let kind = match role {
+            FileRole::Kernel => AssetKind::Kernel,
+            FileRole::EfiImage => AssetKind::Uki,
+            _ => return false,
+        };
+        let (folder, _) = StagedArtifact::kernel_location(key, kind);
+        self.owner.as_deref() == Some(machine.to_string().as_str())
+            && Path::new(layout::ROOT).join(&self.role) == folder
+    }
 }
 
 impl StagedArtifact {
@@ -171,6 +189,18 @@ impl StagedArtifact {
         key: &KernelKey,
         kind: AssetKind,
     ) -> Result<Self, PublishError> {
+        if matches!(kind, AssetKind::EarlyInitrd) {
+            return Self::early(source, machine, "early-initrd");
+        }
+        let (folder, extension) = Self::kernel_location(key, kind);
+        Self::new(source, folder, extension, Some(machine), None)
+    }
+
+    pub fn matches_kernel(&self, machine: MachineId, key: &KernelKey, role: FileRole) -> bool {
+        self.record.matches_kernel(machine, key, role)
+    }
+
+    fn kernel_location(key: &KernelKey, kind: AssetKind) -> (PathBuf, &'static str) {
         let generator = match key.generator() {
             Some(value)
                 if value == "vmlinuz"
@@ -192,13 +222,13 @@ impl StagedArtifact {
             AssetKind::Kernel => ("vmlinuz".to_string(), "bin"),
             AssetKind::Initramfs => (format!("{generator}{fallback}"), "img"),
             AssetKind::Uki => (format!("{generator}{fallback}-uki"), "efi"),
-            AssetKind::EarlyInitrd => return Self::early(source, machine, "early-initrd"),
+            AssetKind::EarlyInitrd => unreachable!("early initrds are shared"),
         };
         let folder = Path::new(layout::ROOT)
             .join("kernels")
             .join(layout::component(key.kernel().as_str()))
             .join(role);
-        Self::new(source, folder, extension, Some(machine), None)
+        (folder, extension)
     }
 
     pub fn decoration(source: &Path, extension: &'static str) -> Result<Self, PublishError> {
@@ -876,6 +906,7 @@ fn artifact_needs_copy(
 }
 
 pub struct PreparedPublication<'lock, 'request> {
+    dependencies: super::DigestDependencies,
     lock: &'lock LockedConfig,
     request: PublicationRequest<'request>,
     observed: Option<ObservedConfig<'request>>,
@@ -886,7 +917,17 @@ pub struct DurablePublication<'lock> {
     pub report: PublishReport,
 }
 
+#[derive(Default)]
+pub(super) struct PublicationAssets<'a> {
+    pub staged: &'a [StagedArtifact],
+    pub checks: super::disk::JournalChecks,
+}
+
 impl<'lock> PreparedPublication<'lock, '_> {
+    pub fn with_dependencies(mut self, dependencies: super::DigestDependencies) -> Self {
+        self.dependencies = dependencies;
+        self
+    }
     pub fn apply(
         self,
         observer: &mut impl PublishObserver,
@@ -896,6 +937,10 @@ impl<'lock> PreparedPublication<'lock, '_> {
         let resolver = request
             .context
             .map(|context| lock.checked_resolver(context.resolver));
+        let assets = PublicationAssets {
+            staged: request.artifacts,
+            checks: super::disk::JournalChecks::new(self.dependencies, resolver.as_ref())?,
+        };
         let context = request
             .context
             .zip(resolver.as_ref())
@@ -914,7 +959,7 @@ impl<'lock> PreparedPublication<'lock, '_> {
                 install,
                 before.bytes,
                 request.candidate,
-                request.artifacts,
+                assets,
                 context.ok_or_else(|| {
                     PublishError::Configuration(
                         "installation requires target and volume bindings".into(),
@@ -926,7 +971,7 @@ impl<'lock> PreparedPublication<'lock, '_> {
             PublicationMode::Plain => lock.publish_plain(
                 before,
                 request.candidate,
-                request.artifacts,
+                assets,
                 context,
                 request.minimum_free_bytes,
                 observer,
@@ -934,7 +979,7 @@ impl<'lock> PreparedPublication<'lock, '_> {
             PublicationMode::Enrolled { binary, runner } => lock.publish_enrolled(
                 before,
                 request.candidate,
-                request.artifacts,
+                assets,
                 Enrollment {
                     binary,
                     runner,
@@ -1322,6 +1367,7 @@ impl LockedConfig {
             verify_plain_loaders(&self.volume, &self.boot, &self.config, request.context)?;
         }
         Ok(PreparedPublication {
+            dependencies: Default::default(),
             lock: self,
             request,
             observed,
@@ -1558,7 +1604,7 @@ impl LockedConfig {
         &self,
         before: ObservedConfig<'_>,
         updated: &Document,
-        artifacts: &[StagedArtifact],
+        assets: PublicationAssets<'_>,
         context: Option<DeploymentContext<'_>>,
         minimum: u64,
         observer: &mut impl PublishObserver,
@@ -1572,10 +1618,11 @@ impl LockedConfig {
         {
             return Err(PublishError::EnrollmentRequired);
         }
+        let artifacts = assets.staged;
         let updated = updated.to_string();
         self.ensure_observed(before.bytes)?;
         verify_plain_loaders(&self.volume, &self.boot, &self.config, context)?;
-        let fallback = context
+        let mut fallback = context
             .and_then(|context| context.resolver.fallback())
             .map_or(Ok(super::fallback::FallbackPlan::default()), |fallback| {
                 fallback.plan(self, updated.as_bytes(), None, false)
@@ -1604,10 +1651,11 @@ impl LockedConfig {
             minimum,
         )?;
         let mut report = self.publish_assets(artifacts, observer)?;
-        self.verify_artifacts(artifacts, context)?;
+        self.verify_artifacts(&assets, context)?;
         report.warnings.extend(fallback.warning.iter().cloned());
         self.save_original(repair, observer)?;
         if fallback_change {
+            fallback.checks = assets.checks;
             let (primary, image) = fallback
                 .primary
                 .as_ref()
@@ -1656,6 +1704,7 @@ impl LockedConfig {
             PublishStep::ConfigStaged,
             observer,
         )?;
+        assets.checks.verify(self)?;
         self.ensure_observed(before.bytes)?;
         replace(
             &self.volume,
@@ -1752,13 +1801,14 @@ impl LockedConfig {
 
     pub(super) fn verify_artifacts(
         &self,
-        artifacts: &[StagedArtifact],
+        assets: &PublicationAssets<'_>,
         context: Option<DeploymentContext<'_>>,
     ) -> Result<(), PublishError> {
         use crate::checksum::ArtifactResolver;
         use std::os::unix::fs::MetadataExt;
         self.verify_volume()?;
-        for artifact in artifacts {
+        assets.checks.verify(self)?;
+        for artifact in assets.staged {
             let path = self.boot.join(artifact.relative_path());
             let file = self.volume.file(&path)?;
             let identity = file.metadata()?;
@@ -2026,6 +2076,26 @@ pub(super) fn write_atomic(
     [staged, named, synced]: [PublishStep; 3],
     observer: &mut impl PublishObserver,
 ) -> Result<(), PublishError> {
+    write_atomic_checked(
+        volume,
+        path,
+        bytes,
+        permissions,
+        [staged, named, synced],
+        observer,
+        || Ok(()),
+    )
+}
+
+pub(super) fn write_atomic_checked(
+    volume: &MountedRoot,
+    path: &Path,
+    bytes: &[u8],
+    permissions: Option<Permissions>,
+    [staged, named, synced]: [PublishStep; 3],
+    observer: &mut impl PublishObserver,
+    check: impl FnOnce() -> Result<(), PublishError>,
+) -> Result<(), PublishError> {
     let temp = stage_bytes(volume, path, bytes, permissions, staged, observer)?;
     if matches!(
         named,
@@ -2036,6 +2106,7 @@ pub(super) fn write_atomic(
     ) {
         volume.verify()?;
     }
+    check()?;
     replace(volume, temp, path, named, observer)?;
     sync_directory(
         volume,

@@ -1400,7 +1400,17 @@ impl<'a> Transaction<'a> {
                     let mut selectors = Vec::new();
                     for (view, expected) in views.iter().zip(&wanted) {
                         if let ExpectedDefault::Entry(id) = *expected {
-                            let entry = self.entry_in(view, id)?;
+                            let entry = self.entry_in(view, id).map_err(|error| {
+                                if let Some(initial) =
+                                    self.initial.iter().find(|v| v.target() == view.target())
+                                    && let DefaultEntry::Resolved { selector, .. } =
+                                        initial.default_entry()
+                                {
+                                    SemanticEditError::RemovedDefault(selector.value.to_string())
+                                } else {
+                                    error
+                                }
+                            })?;
                             if let Ok(path) = view.path_for(entry) {
                                 selectors.push(path);
                             }

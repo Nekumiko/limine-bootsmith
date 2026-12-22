@@ -1,6 +1,8 @@
 //! Host-side artifact identity, hashing, and durable publication.
 
 mod disk;
+mod integrity;
+pub use integrity::ManagedDigests;
 mod efi;
 pub(crate) use efi::check_efi_replay;
 mod enrollment;
@@ -20,8 +22,8 @@ pub use crate::checksum::{
     plan_digests,
 };
 pub use disk::{
-    BootMedium, DiskCoordinate, DiskResolver, LocalVolume, ReferenceCoverage, RetainedConfig,
-    hash_observed, hash_request,
+    BootMedium, DigestDependencies, DiskCoordinate, DiskResolver, LocalVolume, ReferenceCoverage,
+    RetainedConfig, hash_observed, hash_request,
 };
 pub use efi::{
     EfiImage, EfiSigner, EfiVerification, UkiPolicy, UkiSigningSettings, decode_boot_file,

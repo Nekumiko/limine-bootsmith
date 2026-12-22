@@ -995,6 +995,8 @@ fn menu_only_update_skips_initrd_setup_even_with_an_installed_kernel() {
         |_| panic!("a menu-only update must not resolve build inputs"),
         |menu, _| {
             Ok(UpdateCandidate {
+                dependencies: Default::default(),
+                damage: Vec::new(),
                 menu: menu.clone(),
                 assets: Vec::new(),
                 warnings: Vec::new(),
@@ -1221,6 +1223,8 @@ fn fresh_menu_replaces_an_unreadable_config_only_after_all_kernels_build() {
             },
             |menu, _| {
                 Ok(UpdateCandidate {
+                    dependencies: Default::default(),
+                    damage: Vec::new(),
                     menu: menu.clone(),
                     assets: Vec::new(),
                     warnings: Vec::new(),
@@ -1318,9 +1322,15 @@ fn first_hooks_transaction_defers_early_work_and_retries_after_failure() {
             .success()
     );
     assert!(!dir.path().join("pending").exists());
+    for input in ["", "  "] {
+        let missing = run("refresh-packages", "0", input);
+        assert!(!missing.status.success());
+        assert!(String::from_utf8_lossy(&missing.stderr).contains("update"));
+    }
+    assert!(run("refresh-packages", "0", "limine").status.success());
     assert_eq!(
         fs::read_to_string(dir.path().join("calls")).unwrap(),
-        "hook bootstrap\nhook bootstrap\nhook capture-removals\nhook bootstrap\n"
+        "hook bootstrap\nhook bootstrap\nhook capture-removals\nhook bootstrap\nhook update-menu\n"
     );
 }
 
@@ -1481,6 +1491,8 @@ fn hook_reserves_early_initrds_against_disk_and_staged_settings_files() {
                 },
                 |menu, _| {
                     Ok(UpdateCandidate {
+                        dependencies: Default::default(),
+                        damage: Vec::new(),
                         menu: menu.clone(),
                         assets: vec![asset.clone()],
                         warnings: vec![],

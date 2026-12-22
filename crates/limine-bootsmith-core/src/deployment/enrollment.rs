@@ -177,6 +177,7 @@ struct ObservedPair {
 #[derive(Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Journal {
+    checks: super::disk::JournalChecks,
     version: u8,
     #[serde(skip_serializing_if = "Option::is_none")]
     volume: Option<VolumeIdentity>,
@@ -214,6 +215,7 @@ impl Journal {
         };
         Ok(Self {
             version: 4,
+            checks: Default::default(),
             volume,
             esp,
             config: lock
@@ -626,7 +628,7 @@ impl LockedConfig {
         &self,
         before: ObservedConfig<'_>,
         updated: &Document,
-        artifacts: &[StagedArtifact],
+        assets: super::publish::PublicationAssets<'_>,
         enrollment: super::publish::Enrollment<'_>,
         observer: &mut impl PublishObserver,
     ) -> Result<PublishReport, PublishError> {
@@ -655,7 +657,7 @@ impl LockedConfig {
         {
             fallback.protect_shared_config(&self.boot, &self.config, &self.volume, allow_edited)?;
         }
-        validate_enrollment(&self.boot, updated, context, artifacts)?;
+        validate_enrollment(&self.boot, updated, context, assets.staged)?;
         let old = if original_matches && before.retain_previous {
             let bytes = before.bytes.expect("matching config is present");
             let pair = Pair::new(bytes, &old_image);
@@ -682,7 +684,7 @@ impl LockedConfig {
             old,
             old_digest,
         };
-        validated.publish(artifacts, context, runner, generation, min_free, observer)
+        validated.publish(assets, context, runner, generation, min_free, observer)
     }
 
     pub(super) fn active_enrollment(
@@ -938,13 +940,14 @@ impl LockedConfig {
 impl ValidatedConfig<'_> {
     fn publish(
         self,
-        artifacts: &[StagedArtifact],
+        assets: super::publish::PublicationAssets<'_>,
         context: DeploymentContext<'_>,
         runner: &mut dyn EnrollmentRunner,
         generation: Option<Blake2bDigest>,
         min_free: u64,
         observer: &mut impl PublishObserver,
     ) -> Result<PublishReport, PublishError> {
+        let artifacts = assets.staged;
         let lock = self.lock;
         let filename = lock.enrollment_filename(&self.binary)?;
         let marker = lock.state_dir().join(super::install::ENROLLED);
@@ -965,7 +968,7 @@ impl ValidatedConfig<'_> {
             }
             image
         };
-        let fallback = context.resolver.fallback().map_or(
+        let mut fallback = context.resolver.fallback().map_or(
             Ok(super::fallback::FallbackPlan::default()),
             |fallback| {
                 fallback.plan(
@@ -987,7 +990,7 @@ impl ValidatedConfig<'_> {
             )?;
             let mut report = lock.publish_assets(artifacts, observer)?;
             report.warnings.extend(fallback.warning);
-            lock.verify_artifacts(artifacts, Some(context))?;
+            lock.verify_artifacts(&assets, Some(context))?;
             if !marked {
                 write_atomic(
                     &lock.volume,
@@ -1029,7 +1032,7 @@ impl ValidatedConfig<'_> {
         )?;
         let mut report = lock.publish_assets(artifacts, observer)?;
         report.warnings.extend(fallback.warning.iter().cloned());
-        lock.verify_artifacts(artifacts, Some(context))?;
+        lock.verify_artifacts(&assets, Some(context))?;
         lock.ensure_observed(self.before.bytes)?;
         lock.save_original(repair, observer)?;
         if let Some(old) = self.old
@@ -1073,6 +1076,7 @@ impl ValidatedConfig<'_> {
         let old = self.old.unwrap_or(new);
         let edited = observed_config != Some(old.config) || observed_binary != old.binary;
         if fallback_change {
+            fallback.checks = assets.checks;
             let committed = fallback
                 .journal_with_repair(
                     lock,
@@ -1097,6 +1101,7 @@ impl ValidatedConfig<'_> {
             return Ok(report);
         }
         let mut journal = Journal::new(lock, &self.binary, old, new, generation)?;
+        journal.checks = assets.checks;
         if edited {
             journal.observed = Some(ObservedPair {
                 config: observed_config,
@@ -1198,17 +1203,24 @@ impl JournaledPublication<'_> {
         )?;
         let config_changed = observed_config != Some(pair.config);
         let binary_changed = observed_binary != pair.binary;
-        lock.verify_volume()?;
-        if read_optional(&lock.volume, &lock.config)?
-            .as_deref()
-            .map(hash_bytes)
-            != observed_config
-            || lock.digest(&binary_path)? != observed_binary
-        {
-            return Err(PublishError::StaleConfig);
-        }
+        let recheck = |expected_config| {
+            if matches!(action, RecoveryAction::Finish) {
+                self.journal.checks.verify(lock)?;
+            }
+            lock.verify_volume()?;
+            if lock.digest(&binary_path)? != observed_binary
+                || read_optional(&lock.volume, &lock.config)?
+                    .as_deref()
+                    .map(hash_bytes)
+                    != expected_config
+            {
+                return Err(PublishError::StaleConfig);
+            }
+            Ok(())
+        };
+        recheck(observed_config)?;
         if config_changed {
-            write_atomic(
+            super::publish::write_atomic_checked(
                 &lock.volume,
                 &lock.config,
                 &config,
@@ -1219,6 +1231,7 @@ impl JournaledPublication<'_> {
                     PublishStep::ConfigSynced,
                 ],
                 observer,
+                || recheck(observed_config),
             )?;
         } else {
             sync_directory(
@@ -1230,7 +1243,7 @@ impl JournaledPublication<'_> {
         }
         lock.verify_volume()?;
         if binary_changed {
-            write_atomic(
+            super::publish::write_atomic_checked(
                 &lock.volume,
                 &binary_path,
                 &binary,
@@ -1241,6 +1254,7 @@ impl JournaledPublication<'_> {
                     PublishStep::BinarySynced,
                 ],
                 observer,
+                || recheck(Some(pair.config)),
             )?;
         } else {
             sync_directory(

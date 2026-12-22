@@ -11,9 +11,9 @@ pub struct BuildUnit<'a> {
 
 pub struct KernelBuildPlan<'a> {
     pub units: Vec<BuildUnit<'a>>,
-    inventory: &'a KernelInventory,
+    pub(super) inventory: &'a KernelInventory,
     request: &'a RebuildRequest,
-    machine: MachineId,
+    pub(super) machine: MachineId,
     snapshot: bool,
     pub(super) track_generator: bool,
 }

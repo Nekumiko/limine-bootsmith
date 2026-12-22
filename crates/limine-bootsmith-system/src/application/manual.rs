@@ -1,6 +1,4 @@
-use std::io;
-
-use limine_bootsmith_core::deployment::{ConfiguredAssetRole, hash_request, plan_digest_sources};
+use limine_bootsmith_core::deployment::{ConfiguredAssetRole, ManagedDigests};
 use limine_config::{Document, EntryTitle, semantic::*};
 
 use super::{
@@ -13,6 +11,7 @@ use super::{
 
 pub(super) struct EditResult {
     pub candidate: Document,
+    pub warnings: Vec<String>,
     pub implicit_default_changed: Vec<BootTarget>,
 }
 
@@ -20,6 +19,7 @@ impl From<Document> for EditResult {
     fn from(candidate: Document) -> Self {
         Self {
             candidate,
+            warnings: vec![],
             implicit_default_changed: Vec::new(),
         }
     }
@@ -29,6 +29,7 @@ impl From<MenuEditResult> for EditResult {
     fn from(result: MenuEditResult) -> Self {
         Self {
             candidate: result.document,
+            warnings: vec![],
             implicit_default_changed: result.implicit_default_changed,
         }
     }
@@ -46,23 +47,25 @@ pub(super) fn edit(
 pub fn offline(
     operation: &Operation,
     document: &Document,
-    target: BootTarget,
-) -> Outcome<Document> {
+    targets: &[BootTarget],
+) -> Outcome<(Document, Vec<String>)> {
     if !matches!(
         operation,
         Operation::Add(_) | Operation::Edit(_) | Operation::Remove { .. }
     ) {
         return Err("unsupported document edit".into());
     }
-    let result = edit_with(
-        operation,
-        document,
-        &ValidationScope::Single(target),
-        target,
-        None,
-    )?;
+    let target = *targets
+        .first()
+        .ok_or("supply --target FIRMWARE/CPU/LOADER")?;
+    let scope = if targets.len() == 1 {
+        ValidationScope::Single(target)
+    } else {
+        ValidationScope::shared(targets.iter().copied())?
+    };
+    let result = edit_with(operation, document, &scope, target, None)?;
 
-    Ok(result.candidate)
+    Ok((result.candidate, result.warnings))
 }
 fn edit_with(
     operation: &Operation,
@@ -71,7 +74,7 @@ fn edit_with(
     target: BootTarget,
     mut deployment: Option<&mut BootFiles<'_>>,
 ) -> Outcome<EditResult> {
-    let resolver = deployment.as_ref().map(|f| f.context.resolver);
+    let offline = deployment.is_none();
     let mut resolve =
         |source: &super::AssetSource, role, targets: &[BootTarget]| -> Outcome<FileUri> {
             if let Some(files) = deployment.as_mut() {
@@ -92,6 +95,35 @@ fn edit_with(
             .filter(|target| target.firmware() == Firmware::Uefi)
             .collect::<Vec<_>>()
     };
+    if offline && targets.len() > 1 {
+        let selection = match operation {
+            Operation::Edit(args) => Some(&args.selection),
+            Operation::Remove { selection, .. } => Some(selection),
+            _ => None,
+        };
+        let resolve_entry = |view: &SemanticConfig| -> Outcome<_> {
+            if let Some(selected) = selection {
+                Ok(Some(
+                    select(view, selected.entry.as_ref(), selected.id.as_ref())?
+                        .origin()
+                        .line,
+                ))
+            } else if let Operation::Add(args) = operation
+                && let Some(parent) = &args.parent
+            {
+                Ok(Some(select_path(view, parent)?.origin().line))
+            } else {
+                Ok(None)
+            }
+        };
+        let primary = resolve_entry(&view)?;
+        for &other in targets.iter().filter(|&&other| other != target) {
+            if resolve_entry(&document.semantic(other)?)? != primary {
+                return Err(format!("the selector names different source entries on {target} and {other}. Choose a shared entry").into());
+            }
+        }
+    }
+    let mut warnings = Vec::new();
     let mut result: EditResult = match operation {
         Operation::Add(args) => {
             let boot = if let Some(kernel) = &args.boot.kernel {
@@ -144,6 +176,15 @@ fn edit_with(
                 )?,
             )?;
             let fields = &args.fields;
+            if let Some((_, id)) = super::inspection::managed_id(entry) {
+                let mut warning = format!(
+                    "The producer of {id} may regenerate its title and boot options on the next update."
+                );
+                if fields.cmdline.is_some() || fields.clear_cmdline {
+                    warning.push_str(" For persistent extra arguments on packaged kernels, use cmdline.append in the kernel settings.");
+                }
+                warnings.push(warning);
+            }
             let image_targets = || applicable_efi_targets(document, scope, entry);
             let boot = if let Some(file) = &fields.file {
                 let (role, applicable) = match entry.kind() {
@@ -225,18 +266,18 @@ fn edit_with(
                 .filter(|file| options.role.is_none_or(|role| file.role() == role.into()))
                 .collect();
             if let Some(source) = source {
-                let plan = plan_digest_sources(
+                let files_ctx = deployment.as_mut().ok_or("checksums require deployment")?;
+                let location = files_ctx.location;
+                let inventory = ManagedDigests::read(location.boot, location.config)?;
+                super::checksums::apply(
                     document,
-                    scope,
+                    files_ctx.context,
                     &files,
                     source,
-                    resolver.ok_or("checksums require deployment")?,
-                )?;
-                let results = plan
-                    .requests()
-                    .map(hash_request)
-                    .collect::<io::Result<Vec<_>>>()?;
-                plan.apply(document, results)?.into()
+                    &inventory,
+                    &mut files_ctx.dependencies,
+                )?
+                .into()
             } else {
                 clear_digests(document, scope, &files)?.into()
             }
@@ -263,6 +304,21 @@ fn edit_with(
                 } else {
                     EntryPlacement::LastRoot
                 };
+                let mut relative = match position {
+                    EntryPlacement::Before(other)
+                    | EntryPlacement::After(other)
+                    | EntryPlacement::LastChild(other) => Some(other),
+                    _ => None,
+                };
+                while let Some(other) = relative {
+                    if other.origin().line == entry.origin().line {
+                        return Err(
+                            "choose a different destination outside the entry and its children"
+                                .into(),
+                        );
+                    }
+                    relative = other.parent();
+                }
                 edit_entry(
                     document,
                     scope,
@@ -327,6 +383,9 @@ fn edit_with(
         limine_bootsmith_core::ownership::section(&document.to_string())?;
     } else {
         limine_bootsmith_core::ownership::verify_section(document, &result.candidate)?;
+    }
+    if result.candidate.to_string() != document.to_string() {
+        result.warnings = warnings;
     }
     Ok(result)
 }

@@ -18,13 +18,25 @@ limine-bootsmith config show ./limine.conf 'Arch Linux/linux' --target UEFI/x86-
 ```
 
 `check` expands macros and applies static rules for the selected boot target
-based on Limine 12.11.3. It checks URI syntax. Verifying file existence and
-checksums requires a deployment check, and verifying bootability requires a
-boot test. Repeat `--target` for a shared config or use `--syntax-only` for a
+based on Limine 12.11.3. It checks URI syntax. Use
+`limine-bootsmith menu check --verify` to also read local files and compare
+their bytes with menu checksums and managed inventory records. This read-only
+check reports missing, unreadable, unresolved and mismatched files as errors.
+Remote files and files without a menu checksum produce warnings. The check
+does not run generators, fetch remote files or test bootability.
+`menu show ENTRY --resolve` resolves local paths. “Present checksum” describes
+the menu text and gives no assurance that the bytes match. Repeat `--target` for a shared config or use `--syntax-only` for a
 target-independent check. In CI, `--warnings-as-errors` makes warnings fail the
 check. `--json` returns diagnostics with a schema version.
 
-Use the entry path printed by `list` with `show`. To edit a manual entry,
+Copy the escaped entry path printed by `list` verbatim and quote it in the
+shell. A slash, backslash or hash in a title needs the displayed escape.
+Repeated `menu add` calls create distinct entries. Identical siblings use
+paths such as `Rescue`, `Rescue#1` and `Rescue#2`. Removing or moving a
+sibling can renumber these paths. Inspect the menu before retrying an
+interrupted addition. When removing a selected default, supply
+`--select-default ENTRY` for the resulting menu or use `--clear-default`
+to select the first visible row. To edit a manual entry,
 use the same `--settings` file for both commands. The `edit` command rejects
 `--boot-config` and other boot path overrides. Replace `Rescue`
 with a manual entry from that menu.
@@ -67,6 +79,18 @@ the formatted bytes already match.
 For offline edits use Limine URIs and specify the boot target. Replace the
 file with `-` and add `--dry-run` to read stdin and print the edited document.
 The settings section stays protected even without a settings file.
+
+An offline edit writes the shared source. A single `--target` selects the
+view used for editing and validation. Replacing a path containing `${ARCH}`
+with a literal changes it for all architectures. Repeat `--target` on
+`config add`, `edit` or `remove` to check a shared edit and see its effects
+for each target. Selectors must identify the same authored entry across
+these views. A valid URI alone cannot establish kernel architecture.
+
+```sh
+limine-bootsmith config edit ./limine.conf Rescue --title Backup \
+  --target UEFI/x86-64/x86-64 --target UEFI/aarch64/aarch64 --dry-run
+```
 
 ```sh
 limine-bootsmith config add ./limine.conf Rescue --target UEFI/x86-64/x86-64 --kernel 'boot():/rescue'
@@ -221,7 +245,13 @@ A targeted `rebuild` can proceed independently when its identity is unambiguous.
 
 Before pacman removes a kernel, the hook records its package base even if
 another kernel has broken metadata. An unresolved requested identity stops
-the transaction. Removing queued entries from the menu requires a complete
+the transaction. When complete inventory confirms the selected managed
+kernel was removed, maintenance looks for a visible, verified normal kernel
+of the same installation in menu order. All affected targets must agree.
+Explicit settings take precedence. If no safe choice remains, Bootsmith
+keeps the previous menu and queue. Inspect `menu list` and retry with
+`limine-bootsmith update --select-default ENTRY` using an available entry.
+Removing queued entries from the menu requires a complete
 inventory. If that check fails, both `rebuild` and its preview report partial
 completion and the queue stays intact for retry.
 
@@ -241,6 +271,10 @@ limine-bootsmith reset --dry-run
 
 - `refresh` updates file checksums and renews EFI enrollment if needed. Use
   `--role wallpaper` or an entry selector to limit its scope.
+  Both `refresh` and `checksums refresh` accept changed external files.
+  If a managed payload differs from the inventory, rebuild its kernel or
+  redeploy its original manifest. A targeted rebuild can publish a working
+  kernel while reporting damage to another entry as a partial update.
 - `rebuild` regenerates all installed kernels when no package base is given.
 - `reset` replaces the menu with a fresh one. When the menu changes, Bootsmith saves
   the existing config, if present, to `before-repair.conf` in the installation
@@ -265,6 +299,20 @@ the title omits it and adds `UKI` for unified kernel images.
 This excerpt omits boot paths. A fallback entry adds `fallback` after the
 generator on the annotation line. Entries from `[entries]` use
 `#@bootsmith-settings` followed by their settings key.
+
+A rebuild reapplies producer-controlled boot options and generated titles.
+Edits to these fields in a menu or offline copy may therefore be temporary.
+For persistent extra arguments on a packaged kernel, configure its package
+base in settings. For example, to append two arguments to Linux, use
+
+```toml
+[kernels.linux]
+cmdline.append = "quiet splash"
+```
+
+Edit settings-owned entries under `[entries]`. A settings override takes
+precedence over a handwritten value while active. Removing the override
+restores the original displaced value.
 
 Keep annotations with their entries when editing by hand. Leave them out
 when copying an entry to make a manual one. Duplicate or malformed ownership

@@ -38,7 +38,7 @@ pub(super) enum Operation {
     /// Refresh or clear the artifact checksums written in the config.
     #[command(subcommand)]
     Checksums(Checksums),
-    /// Refresh checksums and enrollment without rebuilding kernels.
+    /// Refresh checksums and enrollment without rebuilding kernels. Changed managed bytes require repair.
     Refresh(Refresh),
     /// Inspect, edit and restore a deployed menu.
     #[command(subcommand)]
@@ -346,8 +346,14 @@ pub(super) struct Position {
 pub(super) enum Menu {
     /// List the effective menu and default for a boot target.
     List(Inspection),
-    /// Validate the deployed menu.
-    Check(Check),
+    /// Check menu syntax and target semantics. Use --verify to check deployed files.
+    Check {
+        #[command(flatten)]
+        options: Check,
+        /// Read local files and compare their checksums with the menu and managed inventory.
+        #[arg(long, conflicts_with = "syntax_only")]
+        verify: bool,
+    },
     /// Show an entry's fields, files, and checksums.
     #[command(after_help = "Example: limine-bootsmith menu show 'Arch Linux/linux' --resolve")]
     Show {
@@ -355,7 +361,7 @@ pub(super) enum Menu {
         inspection: Inspection,
         #[command(flatten)]
         selection: Selection,
-        /// Resolve each boot file to a path on the local host.
+        /// Resolve local paths without hashing files. Use menu check --verify to compare checksums.
         #[arg(long)]
         resolve: bool,
     },
@@ -364,7 +370,7 @@ pub(super) enum Menu {
         after_help = "Example: limine-bootsmith menu add Linux --kernel 'boot():/vmlinuz' --initrd 'boot():/initramfs.img'"
     )]
     Add(Add),
-    /// Change selected fields of an existing entry.
+    /// Change selected fields. A rebuild may replace generated titles and boot options.
     #[command(
         after_help = "Example: limine-bootsmith menu edit 'Arch Linux/linux' --title Stable --dry-run"
     )]
@@ -479,8 +485,13 @@ struct Build {
     #[arg(long, global = true)]
     pub generator: Option<String>,
     /// Limit concurrent initramfs build jobs.
-    #[arg(long, global = true)]
+    #[arg(long, global = true, value_parser = parse_jobs)]
     pub jobs: Option<std::num::NonZeroUsize>,
+}
+fn parse_jobs(value: &str) -> Result<std::num::NonZeroUsize, &'static str> {
+    value
+        .parse()
+        .map_err(|_| "expected a whole number of jobs greater than zero")
 }
 #[derive(Subcommand)]
 pub(super) enum Backup {
@@ -504,6 +515,14 @@ pub(super) struct FileTarget {
     document: PathBuf,
     #[arg(long)]
     target: BootTarget,
+}
+#[derive(Args)]
+pub(super) struct EditFile {
+    /// Document path or - for stdin.
+    document: PathBuf,
+    /// Validate the shared source for this target (repeatable). Edits affect every consumer.
+    #[arg(long, required = true)]
+    target: Vec<BootTarget>,
 }
 #[derive(Subcommand)]
 pub(super) enum Config {
@@ -533,21 +552,21 @@ pub(super) enum Config {
     /// Insert a manual entry with Limine URIs.
     Add {
         #[command(flatten)]
-        source: FileTarget,
+        source: EditFile,
         #[command(flatten)]
         add: Add,
     },
-    /// Edit a manual entry.
+    /// Edit shared source. Rebuilding can replace producer-controlled fields.
     Edit {
         #[command(flatten)]
-        source: FileTarget,
+        source: EditFile,
         #[command(flatten)]
         edit: Edit,
     },
     /// Remove a manual entry.
     Remove {
         #[command(flatten)]
-        source: FileTarget,
+        source: EditFile,
         #[command(flatten)]
         selection: Selection,
         #[command(flatten)]
@@ -558,6 +577,7 @@ pub(super) struct Invocation {
     pub request: app::Request,
     pub file: Option<PathBuf>,
     pub target: Option<BootTarget>,
+    pub edit_targets: Vec<BootTarget>,
     pub stdout: bool,
     pub json: bool,
     pub color: Color,
@@ -573,6 +593,7 @@ impl Invocation {
         let mut file = None;
         let mut target = None;
         let mut stdout = false;
+        let mut edit_targets = Vec::new();
         let mut source = |s: FileTarget| {
             file = Some(s.document);
             target = Some(s.target);
@@ -612,11 +633,13 @@ impl Invocation {
                     }
                 }
                 Config::Add { source: s, add } => {
-                    source(s);
+                    file = Some(s.document);
+                    edit_targets = s.target;
                     Op::Add(add.into())
                 }
                 Config::Edit { source: s, edit } => {
-                    source(s);
+                    file = Some(s.document);
+                    edit_targets = s.target;
                     Op::Edit(edit.into())
                 }
                 Config::Remove {
@@ -624,7 +647,8 @@ impl Invocation {
                     selection,
                     options,
                 } => {
-                    source(s);
+                    file = Some(s.document);
+                    edit_targets = s.target;
                     Op::Remove {
                         selection: selection.into(),
                         options: options.into(),
@@ -642,7 +666,10 @@ impl Invocation {
                     ),
                 }),
                 Menu::List(value) => Op::List(value.into()),
-                Menu::Check(value) => Op::Check(value.into()),
+                Menu::Check { options, verify } => Op::Check(app::Check {
+                    verify,
+                    ..options.into()
+                }),
                 Menu::Show {
                     inspection,
                     selection,
@@ -790,6 +817,7 @@ impl Invocation {
         }
         Ok(Self {
             request,
+            edit_targets,
             file,
             target,
             stdout,
@@ -971,6 +999,7 @@ impl From<Check> for app::Check {
             warnings_as_errors,
         } = value;
         Self {
+            verify: false,
             target,
             syntax_only,
             warnings_as_errors,

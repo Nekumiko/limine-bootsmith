@@ -143,6 +143,7 @@ pub enum RecoveryPhase {
 }
 
 pub struct Check {
+    pub verify: bool,
     /// Check a boot target in place of the targets in settings (repeatable).
     pub target: Vec<String>,
     /// Check syntax without selecting a boot target.

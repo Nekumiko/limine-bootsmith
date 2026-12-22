@@ -397,7 +397,15 @@ impl Artifact {
     fn resolve(&self, store: &Path) -> Result<PathBuf, ManifestError> {
         self.validate()?;
         let path = store.join(&self.path);
-        if path.canonicalize()? != path
+        if path.canonicalize().map_err(|error| {
+            io::Error::new(
+                error.kind(),
+                format!(
+                    "could not resolve manifest artifact {}: {error}",
+                    path.display()
+                ),
+            )
+        })? != path
             || !path.symlink_metadata()?.is_file()
             || path.metadata()?.len() == 0
         {
@@ -718,6 +726,7 @@ impl LoadedManifest {
 
 /// A retained manifest generation compiled against one authored config snapshot.
 pub struct ManifestPlan {
+    dependencies: crate::deployment::DigestDependencies,
     revision: Revision,
     targets: Vec<BootTarget>,
     fingerprints: Vec<(PathBuf, Blake2bDigest)>,
@@ -1000,6 +1009,7 @@ fn compile_manifests(
     artifacts.drain(..reserved.len());
     let plan = plan_menu_update(current, scope, &changes, policy)?;
     Ok(ManifestPlan {
+        dependencies: Default::default(),
         revision: current.revision(),
         targets: scope.targets().to_vec(),
         fingerprints,
@@ -1132,7 +1142,13 @@ impl ManifestPlan {
         })
     }
 
-    pub fn finish_candidate(&mut self, candidate: Document, decorations: Vec<StagedArtifact>) {
+    pub fn finish_candidate(
+        &mut self,
+        candidate: Document,
+        decorations: Vec<StagedArtifact>,
+        dependencies: crate::deployment::DigestDependencies,
+    ) {
+        self.dependencies = dependencies;
         self.candidate = candidate;
         self.artifacts.extend(decorations);
     }
@@ -1146,7 +1162,10 @@ impl ManifestPlan {
         observer: &mut impl PublishObserver,
     ) -> Result<DurablePublication<'lock>, ManifestError> {
         let (request, efi_images) = self.publication(current, &mut options)?;
-        let mut publication = lock.prepare_observed(request, observed)?.apply(observer)?;
+        let mut publication = lock
+            .prepare_observed(request, observed)?
+            .with_dependencies(self.dependencies.clone())
+            .apply(observer)?;
         publication.report.efi_images = efi_images;
         Ok(publication)
     }
@@ -1159,7 +1178,10 @@ impl ManifestPlan {
         observer: &mut impl PublishObserver,
     ) -> Result<DurablePublication<'lock>, ManifestError> {
         let (request, efi_images) = self.publication(current, &mut options)?;
-        let mut publication = lock.prepare(request)?.apply(observer)?;
+        let mut publication = lock
+            .prepare(request)?
+            .with_dependencies(self.dependencies.clone())
+            .apply(observer)?;
         publication.report.efi_images = efi_images;
         Ok(publication)
     }

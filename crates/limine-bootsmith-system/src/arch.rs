@@ -125,7 +125,7 @@ mod inventory;
 pub use inventory::{CompleteInventory, DiscoveryIssue, KernelInventory};
 mod selection;
 pub use selection::KernelBuildPlan;
-mod reconciliation;
+pub(crate) mod reconciliation;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[non_exhaustive]
@@ -518,6 +518,7 @@ pub struct KernelFailure {
 
 #[derive(Debug)]
 pub struct UpdateResult {
+    pub damage: Vec<String>,
     pub built: usize,
     pub warnings: Vec<String>,
     pub failures: Vec<KernelFailure>,
@@ -630,6 +631,8 @@ pub struct PreparedUpdate<'a> {
 }
 
 pub struct UpdateCandidate {
+    pub dependencies: limine_bootsmith_core::deployment::DigestDependencies,
+    pub damage: Vec<String>,
     pub menu: Document,
     pub assets: Vec<StagedArtifact>,
     pub warnings: Vec<String>,
@@ -759,10 +762,23 @@ fn run_update_impl(
         .collect();
 
     let previous = selection.check_menu(&current, context.scope, &targets.unavailable)?;
-    let eligible = inventory
-        .complete()
-        .map(|complete| reconciliation::queued_removals(complete, &queued))
-        .unwrap_or_default();
+    let removals = selection.removals(
+        &queued,
+        &previous,
+        &current,
+        context,
+        &mut menu_policy.default_entry,
+    )?;
+    let eligible = removals.eligible;
+    let empty_menu = !fresh
+        && !snapshot
+        && menu_policy.default_entry == DefaultPolicy::Preserve
+        && context.scope.targets().iter().all(|&target| {
+            current.semantic(target).is_ok_and(|view| {
+                view.roots().next().is_none()
+                    && matches!(view.default_entry(), DefaultEntry::Absent)
+            })
+        });
     let mut build_options;
     let (options, mut warnings) = if selection.has_builds() {
         build_options = options.clone();
@@ -866,20 +882,8 @@ fn run_update_impl(
         }
     }
 
-    if !eligible.is_empty() {
-        let mut removals = Vec::new();
-        for base in &eligible {
-            let id = base.kernel_id();
-            if track_generator {
-                removals.extend(previous.get(&id).into_iter().flatten().cloned());
-            } else {
-                removals.extend(
-                    [BootVariant::Normal, BootVariant::Fallback]
-                        .map(|variant| KernelKey::new(id.clone(), variant)),
-                );
-            }
-        }
-        manifests.push(store.persist(&options.group, &[], &removals)?);
+    if !removals.keys.is_empty() {
+        manifests.push(store.persist(&options.group, &[], &removals.keys)?);
     }
     let mut plan = plan_manifests_for_update(
         lock,
@@ -897,17 +901,51 @@ fn run_update_impl(
     if fresh {
         summary.implicit_default_changed.clear();
     }
-    if prepared.is_some() || snapshot {
+    let mut damage = Vec::new();
+    if prepared.is_some() || snapshot || removals.default.is_some() || empty_menu {
         let mut candidate = if prepared.is_some() {
             let menu = protect_selected_default(plan.candidate(), &menu_policy.default_entry)?;
             finish_menu(&menu, plan.artifacts())?
         } else {
             UpdateCandidate {
+                dependencies: Default::default(),
+                damage: Vec::new(),
                 menu: plan.candidate().clone(),
                 assets: Vec::new(),
                 warnings: Vec::new(),
             }
         };
+        let needs_default = |target| {
+            use limine_config::semantic::Timeout;
+            candidate.menu.semantic(target).is_ok_and(|view| {
+                let disabled =
+                    matches!(view.timeout(), Ok(Some(value)) if value.value == Timeout::Disabled);
+                matches!(view.default_entry(), DefaultEntry::Absent) && !disabled
+            })
+        };
+        let initialize =
+            empty_menu && built > 0 && context.scope.targets().iter().copied().all(needs_default);
+        if removals.default.is_some() || initialize {
+            if let Some((menu, label, dependencies)) = reconciliation::choose_replacement(
+                &candidate.menu,
+                machine,
+                inventory,
+                lock.boot_directory(),
+                lock.config_path(),
+                context,
+                plan.artifacts().iter().chain(&candidate.assets),
+            )? {
+                candidate.dependencies.extend(dependencies);
+                candidate.menu = menu;
+                if let Some(old) = &removals.default {
+                    warnings.push(format!("Replaced removed default {old} with {label}"));
+                }
+            } else if let Some(old) = &removals.default {
+                return Err(reconciliation::no_replacement(old).into());
+            } else {
+                warnings.push("Automatic boot is unavailable. Select a bootable entry with menu default ENTRY".into());
+            }
+        }
         if fresh && !snapshot && (installing || !rebuilt_keys.is_empty()) {
             let view = candidate
                 .menu
@@ -960,8 +998,12 @@ fn run_update_impl(
             }
         }
         validate_update_menu(&candidate.menu, context.scope)?;
+        damage = candidate.damage;
+        if (snapshot || installing) && !damage.is_empty() {
+            return Err(io::Error::other(damage.join("\n")).into());
+        }
         warnings.extend(candidate.warnings);
-        plan.finish_candidate(candidate.menu, candidate.assets);
+        plan.finish_candidate(candidate.menu, candidate.assets, candidate.dependencies);
     }
     if !failures.is_empty() {
         for &target in context.scope.targets() {
@@ -1006,6 +1048,7 @@ fn run_update_impl(
         }
     }
     Ok(UpdateResult {
+        damage,
         built,
         warnings,
         failures,

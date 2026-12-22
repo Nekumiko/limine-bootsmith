@@ -2635,3 +2635,175 @@ fn previous_ignores_staging_and_keeps_the_unenrolled_predecessor() {
         next.to_string()
     );
 }
+
+#[test]
+fn refreshed_files_are_rechecked_after_staging_before_menu_switch() {
+    for enrolled in [false, true] {
+        let test = TestEsp::new();
+        let kernel = test.esp.join("linux");
+        fs::write(&kernel, "original").unwrap();
+        let before = document("/Linux\nprotocol: linux\npath: boot():/linux\n");
+        fs::write(&test.config, before.to_string()).unwrap();
+
+        let resolver = disk(&test.esp, &[UEFI]);
+        let scope = ValidationScope::Single(UEFI);
+        let view = before.semantic(UEFI).unwrap();
+        let plan = plan_digests(
+            &before,
+            &scope,
+            &view.files().collect::<Vec<_>>(),
+            &resolver,
+        )
+        .unwrap();
+        let inventory = ManagedDigests::read(&test.esp, &test.config).unwrap();
+        let mut dependencies = DigestDependencies::default();
+        let results = plan
+            .requests()
+            .map(|request| dependencies.checked_digest(&inventory, request).unwrap())
+            .collect::<Vec<_>>();
+        let candidate = plan.apply(&before, results).unwrap();
+        let context = DeploymentContext {
+            scope: &scope,
+            resolver: &resolver,
+        };
+        let lock = test.lock().with_recovery_context(context);
+        let binary = test.esp.join("BOOTX64.EFI");
+        let mut runner = FakeEnroll;
+        let mode = if enrolled {
+            fs::write(&binary, image(hash_bytes(before.to_string().as_bytes()))).unwrap();
+            PublicationMode::Enrolled {
+                binary: &binary,
+                runner: &mut runner,
+            }
+        } else {
+            PublicationMode::Plain
+        };
+        let prepared = lock
+            .prepare(PublicationRequest {
+                before: &before,
+                candidate: &candidate,
+                artifacts: &[],
+                mode,
+                context: Some(DeploymentContext {
+                    scope: &scope,
+                    resolver: &resolver,
+                }),
+                minimum_free_bytes: 0,
+                generation: None,
+            })
+            .unwrap();
+        let outcome = prepared
+            .with_dependencies(dependencies)
+            .apply(&mut |step, _: &Path| {
+                if step == PublishStep::ConfigStaged {
+                    fs::write(&kernel, "changed")?;
+                }
+                Ok(())
+            });
+        assert!(matches!(outcome, Err(PublishError::Collision(_))));
+        assert_eq!(
+            fs::read_to_string(&test.config).unwrap(),
+            before.to_string()
+        );
+        if enrolled {
+            assert!(matches!(
+                lock.recover_enrollment(RecoveryAction::Finish, &mut NoObserver),
+                Err(PublishError::Collision(_))
+            ));
+            fs::write(&kernel, "original").unwrap();
+            lock.recover_enrollment(RecoveryAction::Finish, &mut NoObserver)
+                .unwrap();
+            assert_eq!(lock.read().unwrap().to_string(), candidate.to_string());
+        } else {
+            let unrelated = document("# unrelated\n");
+            lock.prepare(PublicationRequest {
+                before: &before,
+                candidate: &unrelated,
+                artifacts: &[],
+                mode: PublicationMode::Plain,
+                context: Some(context),
+                minimum_free_bytes: 0,
+                generation: None,
+            })
+            .unwrap()
+            .apply(&mut NoObserver)
+            .unwrap();
+        }
+    }
+}
+
+#[test]
+fn managed_checks_follow_file_aliases_but_distinguish_volumes() {
+    let test = TestEsp::new();
+    let lock = test.lock();
+    let (asset, menu) = asset_and_config(&test, b"good");
+    lock.publish(
+        &lock.read().unwrap(),
+        &menu,
+        std::slice::from_ref(&asset),
+        &mut NoObserver,
+    )
+    .unwrap();
+    let alias = test.esp.join("alias");
+    fs::hard_link(test.esp.join(asset.relative_path()), &alias).unwrap();
+    fs::write(&alias, b"bad").unwrap();
+    let inventory = ManagedDigests::read(&test.esp, &test.config).unwrap();
+    let alias_uri = "boot():/alias".parse::<FileUri>().unwrap();
+    let binding = disk(&test.esp, &[UEFI])
+        .bind(UEFI, alias_uri.as_ref().checksum_target())
+        .unwrap();
+    assert!(
+        inventory
+            .check(binding.identity(), hash_bytes(b"bad"))
+            .is_err()
+    );
+    let other = test.modules.join(asset.relative_path());
+    fs::create_dir_all(other.parent().unwrap()).unwrap();
+    fs::write(&other, b"other").unwrap();
+    let binding = disk(&test.modules, &[UEFI])
+        .bind(UEFI, asset.uri().unwrap().as_ref().checksum_target())
+        .unwrap();
+    assert_eq!(inventory.expected(binding.identity()).unwrap(), None);
+}
+
+#[test]
+fn replacement_payload_requires_matching_machine_kernel_and_role() {
+    let test = TestEsp::new();
+    let lock = test.lock();
+    let (asset, menu) = asset_and_config(&test, b"good");
+    lock.publish(
+        &lock.read().unwrap(),
+        &menu,
+        std::slice::from_ref(&asset),
+        &mut NoObserver,
+    )
+    .unwrap();
+    let inventory = ManagedDigests::read(&test.esp, &test.config).unwrap();
+    let other_machine = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa".parse().unwrap();
+    let other_key = KernelKey::new("linux-lts".parse().unwrap(), BootVariant::Normal);
+    let actual = disk(&test.esp, &[UEFI])
+        .bind(UEFI, asset.uri().unwrap().as_ref().checksum_target())
+        .unwrap();
+    for (owner, kernel, role, valid) in [
+        (machine(), key(), FileRole::Kernel, true),
+        (other_machine, key(), FileRole::Kernel, false),
+        (machine(), other_key, FileRole::Kernel, false),
+        (machine(), key(), FileRole::EfiImage, false),
+    ] {
+        assert_eq!(asset.matches_kernel(owner, &kernel, role), valid);
+        assert_eq!(
+            inventory.matches_kernel(actual.identity(), owner, &kernel, role),
+            valid
+        );
+    }
+
+    let source = test.modules.join("same.efi");
+    fs::write(&source, b"identical EFI bytes").unwrap();
+    let app = StagedArtifact::configured(&source, &source, ConfiguredAssetRole::Efi, None).unwrap();
+    let uki_key = key().with_generator("booster").unwrap();
+    let uki = StagedArtifact::from_file(&source, machine(), &uki_key, AssetKind::Uki).unwrap();
+    assert_eq!(uki.digest(), app.digest());
+    assert!(uki.matches_kernel(machine(), &uki_key, FileRole::EfiImage));
+    assert!(!uki.matches_kernel(machine(), &key(), FileRole::EfiImage));
+    assert!(!app.matches_kernel(machine(), &uki_key, FileRole::EfiImage));
+}

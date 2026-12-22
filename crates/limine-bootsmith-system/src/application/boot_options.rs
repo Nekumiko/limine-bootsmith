@@ -877,7 +877,9 @@ mod tests {
 
     #[test]
     fn update_preview_and_enrolled_apply_remove_uninstalled_recovery() {
-        use crate::application::{preview_discovered_entries, settings::Settings};
+        use crate::application::{
+            preview_candidate, preview_discovered_entries, settings::Settings,
+        };
         use crate::arch::{
             BuildRequest, BuildRunner, KernelInventory, RebuildRequest, UpdateOptions,
             UpdateRequest, UpdateTargets, run_update,
@@ -987,20 +989,22 @@ mod tests {
             context,
             &settings.assets,
         );
-        let mut preview = || {
-            preview_discovered_entries(
+        let mut preview = || -> crate::application::Outcome<_> {
+            let (mut candidate, artifacts, removals) =
+                preview_discovered_entries(&settings, &current, &options, &configured)?;
+            preview_candidate(
                 &settings,
                 &current,
-                Some(&current),
-                &options,
+                &mut candidate,
+                &artifacts,
                 ManifestPublication {
                     context,
                     mode: deployment.mode.reborrow(),
                     minimum_free_bytes: 1,
                 },
                 false,
-                &configured,
-            )
+            )?;
+            Ok((candidate, removals))
         };
         let (candidate, removals) = preview().unwrap();
         assert!(candidate.warnings.is_empty());

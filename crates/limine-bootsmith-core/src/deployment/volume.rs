@@ -345,7 +345,7 @@ impl MountedRoot {
         File::open(descriptor_path(&file))
     }
 
-    fn regular_handle(&self, path: &Path) -> io::Result<File> {
+    pub(super) fn regular_handle(&self, path: &Path) -> io::Result<File> {
         let file = self.open_file(path, OFlags::PATH, Mode::empty())?;
         if !file.metadata()?.is_file() {
             return Err(io::Error::other(format!(

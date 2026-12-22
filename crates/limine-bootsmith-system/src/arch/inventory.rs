@@ -108,11 +108,18 @@ impl KernelInventory {
     }
 
     pub fn pacman(modules: &Path) -> Result<Self, UpdateError> {
-        let output = Command::new("pacman").arg("-Ql").output()?;
+        let output = Command::new("pacman")
+            .arg("-Ql")
+            .output()
+            .map_err(|error| {
+                io::Error::other(format!(
+                    "could not run pacman -Ql to scan installed file ownership: {error}"
+                ))
+            })?;
         if !output.status.success() {
             return Err(io::Error::other(format!(
-                "pacman could not scan installed file ownership: {}",
-                String::from_utf8_lossy(&output.stderr).trim()
+                "pacman -Ql could not scan installed file ownership ({}). Check the package database and retry. {}",
+                output.status, String::from_utf8_lossy(&output.stderr).trim()
             ))
             .into());
         }

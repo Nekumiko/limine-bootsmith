@@ -266,11 +266,15 @@ pub enum SemanticEditError {
         #[source]
         error: ExpansionError,
     },
-    #[error("{reason} for {targets:?}")]
+    #[error("{reason} ({})", .targets.iter().map(ToString::to_string).collect::<Vec<_>>().join(", "))]
     Conflict {
         targets: Vec<BootTarget>,
         reason: &'static str,
     },
+    #[error(
+        "the selected default {0} would be removed. Choose --select-default ENTRY or --clear-default"
+    )]
+    RemovedDefault(String),
     #[error("{0}")]
     Field(#[from] SemanticError),
     #[error(transparent)]

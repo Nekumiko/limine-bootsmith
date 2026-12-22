@@ -953,6 +953,9 @@ fn finish_update(args: &Request, result: UpdateResult) -> Outcome<ResultOutput> 
         .filter(|_| args.command.prune_all())
         .map(|report| (report.changed(), cleanup_summary(report, false)));
     let mut output = publication_output(Some(result.publication), None, result.recovery)?;
+    if !complete && output.data["changed"] == false {
+        output.human = "Menu unchanged".into();
+    }
     if let Some((changed, summary)) = cleanup {
         if changed {
             output.data["changed"] = json!(true);
@@ -961,6 +964,8 @@ fn finish_update(args: &Request, result: UpdateResult) -> Outcome<ResultOutput> 
     }
     let result_was_blocked = !retention_warnings.is_empty();
     output.warnings.extend(retention_warnings);
+    output.data["integrity_errors"] = json!(result.damage);
+    output.warnings.extend(result.damage);
     output.warnings.extend(result.warnings);
     output.data["built"] = json!(result.built);
     if result.built > 0 {
@@ -1004,6 +1009,12 @@ fn finish_update(args: &Request, result: UpdateResult) -> Outcome<ResultOutput> 
             .collect::<Vec<_>>()
     );
     output.partial = !complete || (args.command.prune_all() && result_was_blocked);
+    if output.partial {
+        output.human = format!("Update incomplete\n{}", output.human);
+        if matches!(args.command, Operation::Hook { .. }) {
+            output.warnings.push("Packages have changed. Resolve the reported problems and run limine-bootsmith update before rebooting.".into());
+        }
+    }
     if args.command.prune_all() && output.partial {
         output.warnings.push("The fresh menu was published. Resolve the cleanup issue and retry cleanup --all with the same settings.".into());
     }
@@ -1100,6 +1111,7 @@ fn registration_preserves_advice_and_reports_failure_after_publication() {
         .request;
     let finish = |registered| {
         let result = UpdateResult {
+            damage: Vec::new(),
             built: 1,
             warnings: vec!["could not delete an expired backup".into()],
             failures: vec![],
@@ -1137,5 +1149,36 @@ fn registration_preserves_advice_and_reports_failure_after_publication() {
     assert_eq!(
         pending.data["registration_retry"],
         "limine-bootsmith install --preserve-boot-order"
+    );
+}
+
+#[test]
+fn unavailable_hook_target_is_reported_as_pending_work() {
+    let args = Invocation::parse_from(["bootsmith", "hook", "rebuild"])
+        .unwrap()
+        .request;
+    let result = UpdateResult {
+        damage: vec![],
+        built: 0,
+        warnings: vec![],
+        failures: vec![],
+        unavailable: BTreeSet::from(["old-version".into()]),
+        discovery_issues: vec![],
+        summary: Default::default(),
+        publication: PublishReport::default(),
+        recovery: None,
+        retained_removals: Default::default(),
+        cleanup_failures: vec![],
+    };
+    let output = finish_update(&args, result).unwrap();
+    assert!(output.partial);
+    assert!(output.human.starts_with("Update incomplete"));
+    assert!(!output.human.contains("Already current"));
+    assert_eq!(output.data["unavailable"], json!(["old-version"]));
+    assert!(
+        output
+            .warnings
+            .iter()
+            .any(|message| message.contains("limine-bootsmith update"))
     );
 }

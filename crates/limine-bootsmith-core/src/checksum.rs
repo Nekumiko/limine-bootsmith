@@ -102,7 +102,7 @@ pub struct DigestToken {
 pub struct DigestRequest {
     token: DigestToken,
     target: BootTarget,
-    file: DetachedFile,
+    pub(crate) file: DetachedFile,
     binding: ArtifactBinding,
 }
 
@@ -147,7 +147,7 @@ impl DigestResult {
 pub enum DigestError {
     #[error("{0}")]
     Edit(#[from] SemanticEditError),
-    #[error("could not bind a file for {target} at {origin:?}: {error}")]
+    #[error("could not bind a file for {target}: {error}")]
     Unresolved {
         target: BootTarget,
         origin: Origin,

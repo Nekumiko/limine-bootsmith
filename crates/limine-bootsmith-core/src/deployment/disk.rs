@@ -149,8 +149,166 @@ impl CheckedVolumes {
     }
 }
 
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct CheckedDigest {
+    target: String,
+    uri: String,
+    relative: PathBuf,
+    // The primary volume is already authenticated by the switch journal.
+    other_volume: Option<VolumeIdentity>,
+    #[serde(skip)]
+    live: Option<ArtifactBinding>,
+}
+
+/// Bindings verified while preparing one candidate, including files whose
+/// checksums already matched. Move these into the corresponding publication.
+#[derive(Debug, Clone, Default, serde::Serialize, serde::Deserialize)]
+pub struct DigestDependencies(Vec<CheckedDigest>);
+
+#[derive(Debug, Clone, Default, serde::Serialize, serde::Deserialize)]
+pub(super) struct JournalChecks {
+    dependencies: DigestDependencies,
+    #[serde(skip)]
+    live: Option<DiskResolver>,
+}
+
+impl JournalChecks {
+    pub(super) fn new(
+        dependencies: DigestDependencies,
+        resolver: Option<&DiskResolver>,
+    ) -> Result<Self, PublishError> {
+        if dependencies.0.is_empty() {
+            return Ok(Self::default());
+        }
+        let resolver = resolver.ok_or_else(|| {
+            PublishError::Configuration("digest checks require target and volume bindings".into())
+        })?;
+        Ok(Self {
+            dependencies,
+            live: Some(resolver.clone()),
+        })
+    }
+    pub(super) fn verify(&self, lock: &super::LockedConfig) -> Result<(), PublishError> {
+        if self.dependencies.0.is_empty() {
+            return Ok(());
+        }
+        let resolver = self
+            .live
+            .as_ref()
+            .or_else(|| lock.recovery_context.as_ref().map(|(_, r)| r))
+            .ok_or_else(|| {
+                PublishError::Configuration(
+                    "recovery requires the original boot target and volume bindings".into(),
+                )
+            })?;
+        self.dependencies.verify(resolver, &lock.boot, &lock.config)
+    }
+}
+
 type FirmwareReader = fn() -> io::Result<Vec<(String, Option<Blake2bDigest>)>>;
 
+impl DigestDependencies {
+    pub fn checked_digest(
+        &mut self,
+        inventory: &super::ManagedDigests,
+        request: DigestRequest,
+    ) -> io::Result<DigestResult> {
+        let digest = request.binding().hash()?;
+        inventory.check(request.binding().identity(), digest)?;
+        let result = DigestResult::new(
+            request.token(),
+            request.binding().identity().clone(),
+            digest,
+        );
+        self.retain_digest(
+            request.target(),
+            request.file.clone(),
+            request.binding().clone(),
+            digest,
+        )?;
+        Ok(result)
+    }
+
+    /// Keep a dependency on an existing file until the publication switch.
+    pub fn retain_digest(
+        &mut self,
+        target: BootTarget,
+        file: crate::config::semantic::DetachedFile,
+        binding: ArtifactBinding,
+        digest: Blake2bDigest,
+    ) -> io::Result<()> {
+        let locator = file.checksum_target();
+        let uri = crate::config::semantic::FileUri::new(
+            locator.resource().to_owned(),
+            locator.path().parse().map_err(io::Error::other)?,
+            locator.compression(),
+            Some(digest),
+        )
+        .map_err(io::Error::other)?;
+        let volume = binding.identity().volume();
+        let relative = binding
+            .host_path()
+            .strip_prefix(volume)
+            .map_err(io::Error::other)?
+            .into();
+        let other_volume = (volume != binding.context().config_volume)
+            .then(|| VolumeIdentity::read(volume))
+            .transpose()?;
+        self.0.push(CheckedDigest {
+            target: target.to_string(),
+            uri: uri.to_string(),
+            relative,
+            other_volume,
+            live: Some(binding),
+        });
+        Ok(())
+    }
+    pub fn extend(&mut self, other: Self) {
+        self.0.extend(other.0);
+    }
+    fn verify(
+        &self,
+        resolver: &DiskResolver,
+        boot: &Path,
+        config: &Path,
+    ) -> Result<(), PublishError> {
+        if self.0.is_empty() {
+            return Ok(());
+        }
+        let inventory = super::ManagedDigests::read(boot, config)?;
+        for request in &self.0 {
+            let target = request
+                .target
+                .parse()
+                .map_err(|_| PublishError::RecoveryIdentity)?;
+            let uri = request
+                .uri
+                .parse::<crate::config::semantic::FileUri>()
+                .map_err(|_| PublishError::RecoveryIdentity)?;
+            let digest = uri.digest().ok_or(PublishError::RecoveryIdentity)?;
+            let binding = resolver
+                .bind(target, uri.as_ref().checksum_target())
+                .map_err(|e| PublishError::Configuration(e.to_string()))?;
+            let volume = binding.identity().volume();
+            let same_volume = match &request.other_volume {
+                Some(expected) => VolumeIdentity::read(volume)? == *expected,
+                None => volume == boot,
+            };
+            if !same_volume
+                || binding.host_path().strip_prefix(volume) != Ok(request.relative.as_path())
+                || request.live.as_ref().is_some_and(|prior| {
+                    prior.identity() != binding.identity() || prior.context() != binding.context()
+                })
+                || binding.hash()? != digest
+            {
+                return Err(PublishError::Collision(binding.host_path().into()));
+            }
+            inventory.check(binding.identity(), digest)?;
+        }
+        Ok(())
+    }
+}
 impl DiskResolver {
     pub fn new() -> Self {
         Self::default()
@@ -423,7 +581,7 @@ impl DiskResolver {
 }
 
 impl DiskResolver {
-    fn bind_existing(
+    pub fn bind_existing(
         &self,
         target: BootTarget,
         file: ChecksumTarget<'_>,
@@ -558,6 +716,25 @@ pub(super) fn identity(
     Ok(identity)
 }
 
+impl ArtifactBinding {
+    /// Hash the regular file that was bound, rejecting changes during the read.
+    pub fn hash(&self) -> io::Result<Blake2bDigest> {
+        let volume = self.identity().volume();
+        let path = self.host_path();
+        let file = MountedRoot::open(volume, None)
+            .map_err(io::Error::other)?
+            .file(path)?;
+        let (observed, digest) = hash_open_file(file, volume, path)?;
+        if observed != *self.identity() {
+            return Err(io::Error::other(format!(
+                "{} changed before hashing",
+                path.display()
+            )));
+        }
+        Ok(digest)
+    }
+}
+
 pub fn hash_request(request: DigestRequest) -> io::Result<DigestResult> {
     hash_observed(
         request.token(),
@@ -573,18 +750,29 @@ pub fn hash_observed(
 ) -> io::Result<DigestResult> {
     let volume = volume.canonicalize()?;
     let path = path.canonicalize()?;
-    let mut file = File::open(&path)?;
+    let (observed, digest) = hash_open_file(File::open(&path)?, &volume, &path)?;
+    Ok(DigestResult::new(token, observed, digest))
+}
+
+fn hash_open_file(
+    mut file: File,
+    volume: &Path,
+    path: &Path,
+) -> io::Result<(ArtifactIdentity, Blake2bDigest)> {
     let before = file.metadata()?;
-    let observed = identity(&volume, &path, &before)?;
+    let observed = identity(volume, path, &before)?;
     let digest = super::hash_reader(&mut file)?;
     let after = file.metadata()?;
     if before.len() != after.len()
         || before.modified()? != after.modified()?
-        || identity(&volume, &path, &path.metadata()?)? != observed
+        || identity(volume, path, &path.metadata()?)? != observed
     {
-        return Err(io::Error::other("the artifact changed while hashing"));
+        return Err(io::Error::other(format!(
+            "{} changed while hashing",
+            path.display()
+        )));
     }
-    Ok(DigestResult::new(token, observed, digest))
+    Ok((observed, digest))
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]

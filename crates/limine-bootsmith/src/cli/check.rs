@@ -69,12 +69,20 @@ fn execute(args: &Invocation, check: &Check) -> Outcome<ExitCode> {
     } else {
         read_file(source, settings.as_ref().map(|s| s.boot.as_path()))?
     };
-    let report = check::check(&bytes, mode);
+    let mut report = check::check(&bytes, mode);
+    if check.verify
+        && let Some(settings) = &settings
+        && let Some(text) = report.source
+    {
+        verify_files(settings, text, &targets, &mut report)?;
+    }
     let counts = Counts::from_report(&report);
     let failed = counts.errors > 0 || check.warnings_as_errors && counts.warnings > 0;
     let targets: Vec<_> = targets.iter().map(ToString::to_string).collect();
     let mode = if check.syntax_only {
         ReportMode::SyntaxOnly
+    } else if check.verify {
+        ReportMode::Verify
     } else {
         ReportMode::Semantic
     };
@@ -107,6 +115,116 @@ fn execute(args: &Invocation, check: &Check) -> Outcome<ExitCode> {
     } else {
         ExitCode::SUCCESS
     })
+}
+
+fn verify_files(
+    settings: &Settings,
+    text: &str,
+    targets: &[BootTarget],
+    report: &mut CheckReport<'_>,
+) -> Outcome<()> {
+    use limine_bootsmith_core::deployment::ManagedDigests;
+    use limine_config::{
+        Document,
+        semantic::{AuthoredDigest, ResourceRef},
+    };
+    let Ok(document) = Document::parse(text) else {
+        return Ok(());
+    };
+    let resolver = settings.resolver(targets)?;
+    let inventory = ManagedDigests::read(&settings.boot, &settings.config)?;
+    for &target in targets {
+        let Ok(view) = document.semantic(target) else {
+            continue;
+        };
+        for file in view.files() {
+            if let Some(entry) = file.option().entry()
+                && !entry.visible()?
+            {
+                continue;
+            }
+            // Invalid URIs already have a source diagnostic from the static pass.
+            let Ok(locator) = file.checksum_target() else {
+                continue;
+            };
+            let path = locator.path();
+            let mut add = |code, severity, message| {
+                report.diagnostics.push(CheckDiagnostic {
+                    finding: check::Finding {
+                        code,
+                        severity,
+                        message,
+                        span: Some(file.origin().line),
+                        related: vec![],
+                    },
+                    targets: vec![target],
+                })
+            };
+            if matches!(locator.resource(), ResourceRef::Tftp(_)) {
+                add(
+                    "remote_file",
+                    Severity::Warning,
+                    format!("{path} is remote and was not verified"),
+                );
+                continue;
+            }
+            let binding = match resolver.bind_existing(target, locator) {
+                Ok(Some(binding)) => binding,
+                Ok(None) => {
+                    add(
+                        "missing_file",
+                        Severity::Error,
+                        format!("{path} is missing from its bound volume"),
+                    );
+                    continue;
+                }
+                Err(error) => {
+                    add(
+                        "unresolved_file",
+                        Severity::Error,
+                        format!("cannot resolve {path}: {error}"),
+                    );
+                    continue;
+                }
+            };
+            let digest = match binding.hash() {
+                Ok(digest) => digest,
+                Err(error) => {
+                    add(
+                        "unreadable_file",
+                        Severity::Error,
+                        format!("cannot read {path}: {error}"),
+                    );
+                    continue;
+                }
+            };
+            match inventory.expected(binding.identity()) {
+                Ok(Some(expected)) if expected != digest => add(
+                    "inventory_mismatch",
+                    Severity::Error,
+                    format!(
+                        "{path} differs from its managed inventory. Rebuild the kernel or redeploy the original manifest"
+                    ),
+                ),
+                Err(error) => add("unresolved_inventory", Severity::Error, error.to_string()),
+                _ => {}
+            }
+            match file.authored_digest()? {
+                AuthoredDigest::Missing => add(
+                    "missing_checksum",
+                    Severity::Warning,
+                    format!("{path} has no menu checksum"),
+                ),
+                AuthoredDigest::Valid(expected) if expected != digest => add(
+                    "checksum_mismatch",
+                    Severity::Error,
+                    format!("{path} differs from its menu checksum"),
+                ),
+                _ => {}
+            }
+        }
+    }
+    Ok(())
 }
 
 fn selected_targets(check: &Check, settings: Option<&Settings>) -> Outcome<Vec<BootTarget>> {
@@ -189,6 +307,7 @@ fn read_snapshot(reader: impl Read, path: &Path) -> Outcome<Vec<u8>> {
 #[serde(rename_all = "snake_case")]
 enum ReportMode {
     SyntaxOnly,
+    Verify,
     Semantic,
 }
 
@@ -347,6 +466,7 @@ fn render_human(
     let scope = match mode {
         ReportMode::SyntaxOnly => "syntax only".into(),
         ReportMode::Semantic => targets.join(", "),
+        ReportMode::Verify => format!("{}, including local files", targets.join(", ")),
     };
     write_result(writeln!(
         output,

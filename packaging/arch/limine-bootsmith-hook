@@ -5,11 +5,19 @@ pending=/var/lib/limine-bootsmith/first-install
 phase=$1
 if [[ $phase == refresh-packages ]]; then
     phase=update-menu
+    # This hook receives only package names. Detect read failure as well as EOF.
+    if ! targets=$(cat); then
+        targets=
+    fi
+    if [[ $targets != *[![:space:]]* && ! -f $pending ]]; then
+        echo 'Missing pacman refresh targets. Packages have changed. Run sudo limine-bootsmith update before rebooting.' >&2
+        exit 1
+    fi
     while IFS= read -r target; do
         if [[ $target == limine-bootsmith-hooks ]]; then
             phase=bootstrap
         fi
-    done
+    done <<< "$targets"
 elif [[ -f $pending && $(<"$pending") == defer && ( $phase == rebuild || $phase == update-menu ) ]]; then
     # Only the first transaction defers work to the 96 hook.
     if [[ $phase == rebuild ]]; then

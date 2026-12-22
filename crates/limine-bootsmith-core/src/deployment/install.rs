@@ -350,11 +350,12 @@ impl LockedConfig {
         install: Installation<'_>,
         observed: Option<&[u8]>,
         menu: &Document,
-        artifacts: &[StagedArtifact],
+        assets: super::publish::PublicationAssets<'_>,
         context: DeploymentContext<'_>,
         minimum_free: u64,
         observer: &mut impl PublishObserver,
     ) -> Result<PublishReport, PublishError> {
+        let artifacts = assets.staged;
         self.ensure_observed(observed)?;
         let (mut image, record) = install.stage_inputs(
             &self.volume,
@@ -379,7 +380,7 @@ impl LockedConfig {
                 return Err(PublishError::InvalidEnrollment);
             }
         }
-        let fallback = super::fallback::initial_fallback(
+        let mut fallback = super::fallback::initial_fallback(
             context.resolver.fallback(),
             self,
             config.as_bytes(),
@@ -402,7 +403,8 @@ impl LockedConfig {
             minimum_free,
         )?;
         let mut report = self.publish_assets(artifacts, observer)?;
-        self.verify_artifacts(artifacts, Some(context))?;
+        self.verify_artifacts(&assets, Some(context))?;
+        fallback.checks = assets.checks;
         let committed = super::fallback::publish_initial(
             self,
             observed,

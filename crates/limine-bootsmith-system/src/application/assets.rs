@@ -134,6 +134,7 @@ pub(super) enum HostFile {
 }
 
 pub(super) struct BootFiles<'a> {
+    pub dependencies: limine_bootsmith_core::deployment::DigestDependencies,
     pub location: AssetLocation<'a>,
     pub context: DeploymentContext<'a>,
     pub named: &'a NamedAssets,
@@ -149,6 +150,7 @@ impl<'a> BootFiles<'a> {
     ) -> Self {
         Self {
             location,
+            dependencies: Default::default(),
             context,
             named,
             artifacts: Vec::new(),

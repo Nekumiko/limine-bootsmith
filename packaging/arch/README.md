@@ -56,6 +56,16 @@ installed kernels. Before removal, the `60` hook records kernel ownership
 without building or signing. The `95` hook reconciles the menu afterward.
 The `96` hook refreshes Limine and Recovery entries after their package hooks.
 
+The 60, 90 and 96 hooks receive package or path targets on stdin. Empty
+target input during ordinary maintenance indicates a delivery failure.
+Failed pre-transaction capture stops removal. After a post-transaction
+failure the packages may already have changed. Check the package inventory,
+resolve the reported error and run `sudo limine-bootsmith update` before
+rebooting. The 95 hook requires no input. Menu reconciliation alone does
+not rebuild kernels missed by a previous transaction. A truncated stream
+that still contains valid targets may be indistinguishable from a complete
+list, so use a full update after suspected delivery problems.
+
 On first installation the [install script](limine-bootsmith-hooks.install)
 writes `defer` to `/var/lib/limine-bootsmith/first-install`. The `90` and `95`
 hooks defer work to the `96` hook, which starts one build of all kernels.

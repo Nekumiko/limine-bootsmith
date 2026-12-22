@@ -494,6 +494,7 @@ pub(super) struct SwitchMode {
 
 #[derive(Default)]
 pub(super) struct FallbackPlan<'a> {
+    pub(super) checks: super::disk::JournalChecks,
     pub primary: Option<(&'a Path, Vec<u8>)>,
     files: Vec<(Role, PathBuf, Vec<u8>)>,
     pub warning: Option<String>,
@@ -673,6 +674,7 @@ impl FallbackPlan<'_> {
             });
         }
         let journal = SwitchJournal {
+            checks: self.checks.clone(),
             version: 4,
             format: "fallback".into(),
             identity: identity.clone(),
@@ -808,6 +810,7 @@ impl Repair {
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(super) struct SwitchJournal {
+    pub(super) checks: super::disk::JournalChecks,
     version: u8,
     format: String,
     identity: EspIdentity,
@@ -1135,6 +1138,9 @@ impl SwitchJournal {
         let work = lock.boot.join(&self.working);
         let mut report = PublishReport::default();
         let restore = matches!(action, RecoveryAction::RestorePrevious);
+        if !restore {
+            self.checks.verify(lock)?;
+        }
         let replacing = self.initial
             && self
                 .repair
@@ -1217,6 +1223,24 @@ impl SwitchJournal {
             if digest(&lock.volume, path)? != *active {
                 return Err(PublishError::StaleConfig);
             }
+            let recheck = || {
+                if !restore
+                    && matches!(
+                        file.role,
+                        Role::PrimaryConfig
+                            | Role::PrimaryLoader
+                            | Role::FallbackConfig
+                            | Role::FallbackLoader
+                    )
+                {
+                    self.checks.verify(lock)?;
+                }
+                lock.verify_volume()?;
+                if digest(&lock.volume, path)? != *active {
+                    return Err(PublishError::StaleConfig);
+                }
+                Ok(())
+            };
             if *active != desired {
                 if let Some(desired) = desired {
                     let source = if restore {
@@ -1243,6 +1267,7 @@ impl SwitchJournal {
                         if digest(&lock.volume, &staging)? != Some(desired) {
                             return Err(PublishError::InvalidEnrollment);
                         }
+                        recheck()?;
                         lock.volume.rename(&staging, path, RenameFlags::NOREPLACE)?;
                         lock.volume.file(path)?.sync_all()?;
                         observe(named, path, observer)?;
@@ -1254,13 +1279,14 @@ impl SwitchJournal {
                         )?;
                     } else {
                         let bytes = lock.volume.read(&work.join(source))?;
-                        write_atomic(
+                        super::publish::write_atomic_checked(
                             &lock.volume,
                             path,
                             &bytes,
                             lock.permissions(path)?,
                             [stage, named, synced],
                             observer,
+                            recheck,
                         )?;
                     }
                 } else {
@@ -1866,33 +1892,73 @@ mod tests {
         };
 
         assert!(
-            lock.install_loader(install(), None, &menu, &[], context, 1, &mut NoObserver)
-                .is_err()
+            lock.install_loader(
+                install(),
+                None,
+                &menu,
+                Default::default(),
+                context,
+                1,
+                &mut NoObserver
+            )
+            .is_err()
         );
         fs::remove_file(&policy.primary).unwrap();
         assert!(
-            lock.install_loader(install(), None, &menu, &[], context, 1, &mut NoObserver)
-                .is_err()
+            lock.install_loader(
+                install(),
+                None,
+                &menu,
+                Default::default(),
+                context,
+                1,
+                &mut NoObserver
+            )
+            .is_err()
         );
         fs::remove_file(lock.config_path()).unwrap();
 
         let foreign = policy.primary.with_file_name("other.efi");
         fs::write(&foreign, b"unrelated loader").unwrap();
         assert!(
-            lock.install_loader(install(), None, &menu, &[], context, 1, &mut NoObserver)
-                .is_err()
+            lock.install_loader(
+                install(),
+                None,
+                &menu,
+                Default::default(),
+                context,
+                1,
+                &mut NoObserver
+            )
+            .is_err()
         );
         assert_eq!(fs::read(&foreign).unwrap(), b"unrelated loader");
         fs::remove_file(&foreign).unwrap();
 
         fs::remove_file(&image_source).unwrap();
         let error = lock
-            .install_loader(install(), None, &menu, &[], context, 1, &mut NoObserver)
+            .install_loader(
+                install(),
+                None,
+                &menu,
+                Default::default(),
+                context,
+                1,
+                &mut NoObserver,
+            )
             .unwrap_err();
         assert!(error.to_string().contains(image_source.to_str().unwrap()));
         fs::write(&image_source, image(ZERO)).unwrap();
-        lock.install_loader(install(), None, &menu, &[], context, 1, &mut NoObserver)
-            .unwrap();
+        lock.install_loader(
+            install(),
+            None,
+            &menu,
+            Default::default(),
+            context,
+            1,
+            &mut NoObserver,
+        )
+        .unwrap();
         let other = boot.path().join("EFI/BOOT/BOOTX64.EFI");
         fs::create_dir_all(other.parent().unwrap()).unwrap();
         fs::write(&other, b"other loader").unwrap();
@@ -1942,7 +2008,7 @@ mod tests {
             install(),
             Some(&observed),
             &menu,
-            &[],
+            Default::default(),
             context,
             1,
             &mut NoObserver,
@@ -2051,6 +2117,90 @@ mod tests {
             next
         );
         assert!(!lock.journal_path().exists());
+    }
+
+    #[test]
+    fn fallback_rechecks_dependencies_at_staging_and_recovery() {
+        use crate::config::semantic::ValidationScope;
+        use crate::deployment::ArtifactResolver;
+        use crate::deployment::{BootMedium, DiskCoordinate, DiskResolver, LocalVolume};
+
+        let (boot, lock, policy) = fixture();
+        let candidate = Document::parse(&format!(
+            "/Linux\nprotocol: linux\npath: boot():/linux#{}\n",
+            hash_bytes(b"good")
+        ))
+        .unwrap();
+        let before = lock.read().unwrap();
+        let target = "UEFI/x86-64/x86-64".parse().unwrap();
+        let scope = ValidationScope::Single(target);
+        let coord = DiskCoordinate::new(false, 1, 1).unwrap();
+        let mut resolver = DiskResolver::new();
+        resolver
+            .add_target(
+                target,
+                BootMedium::Disk {
+                    boot: coord,
+                    config: coord,
+                },
+                [LocalVolume::new(coord, boot.path()).unwrap()],
+            )
+            .unwrap();
+
+        resolver.set_fallback(policy);
+        let kernel = boot.path().join("linux");
+        fs::write(&kernel, "good").unwrap();
+        let context = DeploymentContext {
+            scope: &scope,
+            resolver: &resolver,
+        };
+        let lock = lock.with_recovery_context(context);
+        let view = candidate.semantic(target).unwrap();
+        let file = view.files().next().unwrap();
+        let binding = resolver
+            .bind(target, file.checksum_target().unwrap())
+            .unwrap();
+        let mut dependencies = crate::deployment::DigestDependencies::default();
+        dependencies
+            .retain_digest(target, file.detach().unwrap(), binding, hash_bytes(b"good"))
+            .unwrap();
+        let result = lock
+            .prepare(PublicationRequest {
+                before: &before,
+                candidate: &candidate,
+                artifacts: &[],
+                mode: PublicationMode::Plain,
+                context: Some(context),
+                minimum_free_bytes: 0,
+                generation: None,
+            })
+            .unwrap()
+            .with_dependencies(dependencies)
+            .apply(&mut |step, _: &Path| {
+                if step == PublishStep::ConfigStaged {
+                    fs::write(&kernel, "bad")?;
+                }
+                Ok(())
+            });
+        assert!(
+            matches!(result, Err(PublishError::Collision(_))),
+            "{:?}",
+            result.err()
+        );
+        assert_eq!(fs::read(lock.config_path()).unwrap(), b"# old\n");
+        assert!(!boot.path().join("EFI/BOOT/limine.conf").exists());
+        assert!(matches!(
+            lock.finish_pending(&PublicationMode::Plain, &mut NoObserver),
+            Err(PublishError::Collision(_))
+        ));
+        fs::write(&kernel, "good").unwrap();
+        lock.finish_pending(&PublicationMode::Plain, &mut NoObserver)
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            fs::read_to_string(lock.config_path()).unwrap(),
+            candidate.to_string()
+        );
     }
 
     #[test]
