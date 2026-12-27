@@ -443,12 +443,18 @@ impl<'a> FileUriRef<'a> {
     }
 }
 
-impl fmt::Display for FileUriRef<'_> {
+impl fmt::Display for ChecksumTarget<'_> {
     fn fmt(&self, out: &mut fmt::Formatter<'_>) -> fmt::Result {
         if self.compression() == Compression::Gzip {
             out.write_str("$")?;
         }
-        write!(out, "{}:{}", self.resource(), self.path())?;
+        write!(out, "{}:{}", self.resource(), self.path())
+    }
+}
+
+impl fmt::Display for FileUriRef<'_> {
+    fn fmt(&self, out: &mut fmt::Formatter<'_>) -> fmt::Result {
+        self.locator.fmt(out)?;
         if let Some(digest) = self.digest {
             write!(out, "#{digest}")?;
         }

@@ -320,7 +320,9 @@ impl DiskResolver {
         resolver
     }
 
-    pub(super) fn in_transaction(&self) -> Self {
+    /// Keep opened mount roots across lookups. Each binding verifies that
+    /// its root still refers to the same mount and directory.
+    pub fn in_transaction(&self) -> Self {
         self.with_checked_volumes(self.checked_volumes.clone().unwrap_or_default())
     }
 
@@ -586,6 +588,34 @@ impl DiskResolver {
         target: BootTarget,
         file: ChecksumTarget<'_>,
     ) -> Result<Option<ArtifactBinding>, ResolveError> {
+        Ok(self
+            .bind_revision(target, file)?
+            .map(|(binding, _)| binding))
+    }
+
+    /// Re-resolve the original locator, including FAT spelling and volume
+    /// selection. Different aliases can stop referring to the same file.
+    pub fn still_observed(
+        &self,
+        target: BootTarget,
+        file: ChecksumTarget<'_>,
+        context: &BootVolumeContext,
+        observed: &ObservedArtifact,
+    ) -> Result<bool, ResolveError> {
+        Ok(self
+            .bind_revision(target, file)?
+            .is_some_and(|(binding, revision)| {
+                binding.context() == context
+                    && binding.identity() == &observed.identity
+                    && revision == observed.revision
+            }))
+    }
+
+    fn bind_revision(
+        &self,
+        target: BootTarget,
+        file: ChecksumTarget<'_>,
+    ) -> Result<Option<(ArtifactBinding, FileRevision)>, ResolveError> {
         let (context, root, relative) = self.destination(target, file)?;
         let fail = |error: io::Error| ResolveError(error.to_string());
         let expected = if root == context.config_volume && self.expected_esp.is_some() {
@@ -607,8 +637,9 @@ impl DiskResolver {
             .and_then(|file| file.metadata())
             .map_err(fail)?;
         let metadata = path.metadata().map_err(fail)?;
-        if (checked.dev(), checked.ino(), checked.len())
-            != (metadata.dev(), metadata.ino(), metadata.len())
+        let revision = FileRevision::read(&checked);
+        if (checked.dev(), checked.ino()) != (metadata.dev(), metadata.ino())
+            || revision != FileRevision::read(&metadata)
         {
             return Err(ResolveError(
                 "boot file changed while resolving its binding".into(),
@@ -618,7 +649,10 @@ impl DiskResolver {
             .verify()
             .map_err(|error| ResolveError(error.to_string()))?;
         let identity = identity(root, &path, &checked).map_err(fail)?;
-        Ok(Some(ArtifactBinding::new(context, identity, path)))
+        Ok(Some((
+            ArtifactBinding::new(context, identity, path),
+            revision,
+        )))
     }
 }
 
@@ -716,22 +750,57 @@ pub(super) fn identity(
     Ok(identity)
 }
 
+/// Evidence from the descriptor used for hashing. A file's contents can
+/// change while its volume, path, device and inode all stay the same.
+pub struct ObservedArtifact {
+    identity: ArtifactIdentity,
+    revision: FileRevision,
+    digest: Blake2bDigest,
+}
+
+impl ObservedArtifact {
+    pub fn digest(&self) -> Blake2bDigest {
+        self.digest
+    }
+}
+
+#[derive(PartialEq, Eq)]
+struct FileRevision {
+    length: u64,
+    modified: (i64, i64),
+    changed: (i64, i64),
+}
+
+impl FileRevision {
+    fn read(metadata: &Metadata) -> Self {
+        Self {
+            length: metadata.len(),
+            modified: (metadata.mtime(), metadata.mtime_nsec()),
+            changed: (metadata.ctime(), metadata.ctime_nsec()),
+        }
+    }
+}
+
 impl ArtifactBinding {
     /// Hash the regular file that was bound, rejecting changes during the read.
     pub fn hash(&self) -> io::Result<Blake2bDigest> {
+        Ok(self.observe()?.digest())
+    }
+
+    pub fn observe(&self) -> io::Result<ObservedArtifact> {
         let volume = self.identity().volume();
         let path = self.host_path();
         let file = MountedRoot::open(volume, None)
             .map_err(io::Error::other)?
             .file(path)?;
-        let (observed, digest) = hash_open_file(file, volume, path)?;
-        if observed != *self.identity() {
+        let observed = hash_open_file(file, volume, path)?;
+        if observed.identity != *self.identity() {
             return Err(io::Error::other(format!(
                 "{} changed before hashing",
                 path.display()
             )));
         }
-        Ok(digest)
+        Ok(observed)
     }
 }
 
@@ -750,29 +819,31 @@ pub fn hash_observed(
 ) -> io::Result<DigestResult> {
     let volume = volume.canonicalize()?;
     let path = path.canonicalize()?;
-    let (observed, digest) = hash_open_file(File::open(&path)?, &volume, &path)?;
-    Ok(DigestResult::new(token, observed, digest))
+    let observed = hash_open_file(File::open(&path)?, &volume, &path)?;
+    Ok(DigestResult::new(token, observed.identity, observed.digest))
 }
 
-fn hash_open_file(
-    mut file: File,
-    volume: &Path,
-    path: &Path,
-) -> io::Result<(ArtifactIdentity, Blake2bDigest)> {
+fn hash_open_file(mut file: File, volume: &Path, path: &Path) -> io::Result<ObservedArtifact> {
     let before = file.metadata()?;
     let observed = identity(volume, path, &before)?;
     let digest = super::hash_reader(&mut file)?;
     let after = file.metadata()?;
-    if before.len() != after.len()
-        || before.modified()? != after.modified()?
-        || identity(volume, path, &path.metadata()?)? != observed
+    let revision = FileRevision::read(&before);
+    let current = path.metadata()?;
+    if revision != FileRevision::read(&after)
+        || revision != FileRevision::read(&current)
+        || identity(volume, path, &current)? != observed
     {
         return Err(io::Error::other(format!(
             "{} changed while hashing",
             path.display()
         )));
     }
-    Ok((observed, digest))
+    Ok(ObservedArtifact {
+        identity: observed,
+        revision,
+        digest,
+    })
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]

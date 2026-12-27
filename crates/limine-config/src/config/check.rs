@@ -1,4 +1,17 @@
 //! Static checks against Limine v12.11.3. All locations refer to the authored bytes.
+//!
+//! [check] accepts raw bytes so a caller can report encoding problems along
+//! with syntax failures. Inspect [CheckReport::diagnostics] even when the
+//! buffer decoded successfully. [CheckDiagnostic::targets] can be empty
+//! for problems independent of firmware or architecture.
+//!
+//! ```
+//! use limine_config::check::{check, CheckMode, Severity};
+//!
+//! let report = check(b"/Linux\npath: boot():/bad\0path\n", CheckMode::SyntaxOnly);
+//! assert!(report.source.is_some());
+//! assert!(report.diagnostics.iter().any(|d| d.finding.severity == Severity::Error));
+//! ```
 
 mod rules;
 mod uri;
@@ -93,6 +106,27 @@ pub struct CheckReport<'a> {
 /// Check one snapshot. Select valid targets with BootTarget::is_supported before
 /// calling with semantic scope. Repeated targets are evaluated once.
 pub fn check<'a>(source: &'a [u8], mode: CheckMode<'_>) -> CheckReport<'a> {
+    analyze(source, mode, None)
+}
+
+/// Check every applicable file locator and digest strictly, including optional
+/// resources and extensions. Visit each structurally valid view once, in target
+/// order, so the caller can verify files against the same expanded snapshot.
+/// Invalid locators, malformed digests and visibility errors are reported even
+/// when other entries can still be checked.
+pub fn check_for_verification<'a>(
+    source: &'a [u8],
+    targets: &[BootTarget],
+    mut visit: impl FnMut(&SemanticConfig),
+) -> CheckReport<'a> {
+    analyze(source, CheckMode::Semantic(targets), Some(&mut visit))
+}
+
+fn analyze<'a>(
+    source: &'a [u8],
+    mode: CheckMode<'_>,
+    mut visit: Option<&mut dyn FnMut(&SemanticConfig)>,
+) -> CheckReport<'a> {
     let source = match std::str::from_utf8(source) {
         Ok(source) => source,
         Err(error) => {
@@ -115,7 +149,7 @@ pub fn check<'a>(source: &'a [u8], mode: CheckMode<'_>) -> CheckReport<'a> {
             };
         }
     };
-    let mut findings = Findings::new(source);
+    let mut findings = Findings::new(source, visit.is_some());
     let Ok(document) = Document::parse(source) else {
         findings.add(Finding::new(
             "parser_size_limit",
@@ -196,6 +230,9 @@ pub fn check<'a>(source: &'a [u8], mode: CheckMode<'_>) -> CheckReport<'a> {
                 }
                 if valid {
                     rules::check(&view, &mut findings);
+                    if let Some(visit) = &mut visit {
+                        visit(&view);
+                    }
                 }
             }
         }
@@ -258,6 +295,7 @@ fn expansion_finding(failure: ExpansionFailure) -> Finding {
 }
 
 struct Findings<'a> {
+    verifying: bool,
     source: &'a str,
     target: Option<BootTarget>,
     indices: HashMap<Finding, usize>,
@@ -265,8 +303,9 @@ struct Findings<'a> {
 }
 
 impl<'a> Findings<'a> {
-    fn new(source: &'a str) -> Self {
+    fn new(source: &'a str, verifying: bool) -> Self {
         Self {
+            verifying,
             source,
             target: None,
             indices: HashMap::new(),

@@ -331,6 +331,16 @@ impl SemanticConfig {
     }
 
     pub fn default_entry(&self) -> DefaultEntry<'_> {
+        self.resolve_default(false)
+    }
+
+    /// Resolve the configured menu row, including a directory. When the option is
+    /// absent the first visible row is the implicit selection.
+    pub fn default_row(&self) -> DefaultEntry<'_> {
+        self.resolve_default(true)
+    }
+
+    fn resolve_default(&self, directories: bool) -> DefaultEntry<'_> {
         let Some(option) = self.global(&["default_entry"]) else {
             return DefaultEntry::Absent;
         };
@@ -339,7 +349,10 @@ impl SemanticConfig {
             let Some(selector) = selector else {
                 return Ok(None);
             };
-            Ok(self.select_entry(&selector)?.map(|entry| (selector, entry)))
+            Ok(self
+                .lookup_entry(&selector)?
+                .filter(|entry| directories || !entry.is_directory())
+                .map(|entry| (selector, entry)))
         });
         match selection {
             Ok(Some((value, entry))) => DefaultEntry::Resolved {
@@ -354,7 +367,8 @@ impl SemanticConfig {
         }
     }
 
-    pub(in crate::config) fn autoboot_timeout(&self) -> Timeout {
+    /// Countdown used by the loader, including the default and any numeric coercion.
+    pub fn autoboot_timeout(&self) -> Timeout {
         self.global(&["timeout"])
             .map_or(Timeout::Delay(Duration::from_secs(5)), |option| {
                 // Limine consumes the ASCII prefix even if the cutoff divides a

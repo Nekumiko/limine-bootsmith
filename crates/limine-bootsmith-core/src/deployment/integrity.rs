@@ -12,7 +12,7 @@ use std::{
     path::{Path, PathBuf},
 };
 
-#[derive(Default)]
+#[derive(Default, PartialEq, Eq)]
 pub struct ManagedDigests {
     boot: PathBuf,
     records: Vec<(PathBuf, Option<ArtifactIdentity>, layout::AssetRecord)>,

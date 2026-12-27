@@ -362,3 +362,20 @@ fn timeout_and_command_line_preserve_existing_spelling() {
             .contains("PaTh:\tboot():/two\nCmDlInE: keep")
     );
 }
+
+#[test]
+fn configured_directory_is_a_row_but_never_a_boot_entry() {
+    for selector in ["Group", "1"] {
+        let doc = document(&format!(
+            "default_entry: {selector}\n/+Group\n//Linux\nprotocol: linux\npath: boot():/kernel\n"
+        ));
+        let view = doc.semantic(UEFI).unwrap();
+        assert!(
+            matches!(view.default_row(), DefaultEntry::Resolved { entry, .. } if entry.is_directory())
+        );
+        assert!(matches!(
+            view.default_entry(),
+            DefaultEntry::Unresolved { .. }
+        ));
+    }
+}

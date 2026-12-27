@@ -22,8 +22,8 @@ pub use crate::checksum::{
     plan_digests,
 };
 pub use disk::{
-    BootMedium, DigestDependencies, DiskCoordinate, DiskResolver, LocalVolume, ReferenceCoverage,
-    RetainedConfig, hash_observed, hash_request,
+    BootMedium, DigestDependencies, DiskCoordinate, DiskResolver, LocalVolume, ObservedArtifact,
+    ReferenceCoverage, RetainedConfig, hash_observed, hash_request,
 };
 pub use efi::{
     EfiImage, EfiSigner, EfiVerification, UkiPolicy, UkiSigningSettings, decode_boot_file,

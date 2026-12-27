@@ -12,7 +12,7 @@ limine-config.workspace = true
 limine-bootsmith-core.workspace = true
 thiserror.workspace = true
 tempfile.workspace = true
-serde.workspace = true
+serde = { workspace = true, features = ["rc"] }
 clap = { version = "4.6.10", features = ["derive"] }
 rustix = { workspace = true, features = ["process"] }
 anstream.workspace = true

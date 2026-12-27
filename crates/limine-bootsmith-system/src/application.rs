@@ -15,6 +15,7 @@ mod host;
 pub use host::Host;
 pub mod inspection;
 mod manual;
+pub mod verification;
 pub use history::RestoreFailure;
 pub use manual::offline;
 

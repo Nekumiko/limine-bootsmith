@@ -457,3 +457,318 @@ fn retained_entry_cannot_replace_default_with_another_kernels_payload() {
     assert!(queue.exists());
     assert_eq!(t.menu(), edited);
 }
+
+fn verification_report(t: &Trial, success: bool, extra: &[&str]) -> serde_json::Value {
+    let mut args = vec!["menu", "check", "--verify", "--json"];
+    args.extend_from_slice(extra);
+    let output = if success { t.ok(&args) } else { t.fail(&args) };
+    let mut json: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    if success {
+        json["result"].take()
+    } else {
+        assert_eq!(json["error"]["code"], "config_check_failed", "{json}");
+        json["error"]["details"].take()
+    }
+}
+
+#[test]
+fn shared_missing_file_names_each_entry_and_the_numbered_default_once() {
+    let t = Trial::new();
+    t.write("default_entry: 2\n/Rescue\nprotocol: linux\npath: boot():/shared\n/Rescue\nprotocol: linux\npath: boot():/shared\n");
+    let report = verification_report(&t, false, &[]);
+    assert_eq!(report["counts"]["errors"], 1);
+    let diagnostic = &report["diagnostics"][0];
+    assert_eq!(diagnostic["code"], "missing_file");
+    let refs = &diagnostic["references"];
+    assert_eq!(refs[0]["entry"], "Rescue");
+    assert_eq!(refs[1]["entry"], "Rescue#1");
+    assert_eq!(refs[0]["is_default"], false);
+    assert_eq!(refs[1]["is_default"], true);
+    assert_ne!(refs[0]["span"], refs[1]["span"]);
+    assert_eq!(report["verification"]["coverage"]["missing_references"], 2);
+    let out = t.fail(&["menu", "check", "--verify"]);
+    let text = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(text.matches("missing_file").count(), 1);
+    assert!(text.contains("Rescue#1 (default) · kernel"), "{text}");
+    assert!(text.contains("line 4") && text.contains("line 7"), "{text}");
+    assert!(!text.contains("rebuild"), "{text}");
+}
+
+#[test]
+fn shared_files_check_each_authored_digest_and_count_failures_once() {
+    let t = Trial::new();
+    fs::write(t.boot().join("shared"), "image").unwrap();
+    t.write(&format!("/Correct\nprotocol: linux\npath: boot():/shared#{}\n/Wrong\nprotocol: linux\npath: boot(1):/shared#{}\n/Unchecked\nprotocol: linux\npath: boot():/shared\n",
+        hash_bytes(b"image"),hash_bytes(b"other")));
+    let report = verification_report(&t, false, &[]);
+    let coverage = &report["verification"]["coverage"];
+    assert_eq!(coverage["verified_files"], 0);
+    assert_eq!(coverage["failed_files"], 1);
+    assert_eq!(coverage["unchecked_files"], 0);
+    let diagnostics = report["diagnostics"].as_array().unwrap();
+    for (code, entry) in [
+        ("missing_checksum", "Unchecked"),
+        ("checksum_mismatch", "Wrong"),
+    ] {
+        let diagnostic = diagnostics.iter().find(|d| d["code"] == code).unwrap();
+        let refs = diagnostic["references"].as_array().unwrap();
+        assert_eq!(refs.len(), 1);
+        assert_eq!(refs[0]["entry"], entry);
+        let uri = if entry == "Wrong" {
+            "boot(1):/shared"
+        } else {
+            "boot():/shared"
+        };
+        assert_eq!(refs[0]["uri"], uri);
+        assert!(diagnostic["message"].as_str().unwrap().contains(uri));
+        assert_eq!(refs[0]["is_default"], false);
+    }
+}
+
+#[test]
+fn inventory_can_verify_a_file_without_an_authored_checksum() {
+    let t = Trial::new();
+    let lts = t.lts();
+    let path = lts.strip_prefix(t.boot()).unwrap().display();
+    t.write(&format!("/Manual\nprotocol: linux\npath: boot():/{path}\n"));
+    let report = verification_report(&t, true, &[]);
+    assert_eq!(report["verification"]["coverage"]["verified_files"], 1);
+    assert_eq!(report["diagnostics"][0]["code"], "missing_checksum");
+    t.fail(&["menu", "check", "--verify", "--warnings-as-errors"]);
+    fs::write(lts, "bad").unwrap();
+    let report = verification_report(&t, false, &[]);
+    assert_eq!(report["verification"]["coverage"]["failed_files"], 1);
+    assert_eq!(report["diagnostics"][0]["code"], "inventory_mismatch");
+}
+
+#[test]
+fn verification_marks_only_visible_defaults_in_each_target() {
+    let t = Trial::new();
+    fs::write(t.boot().join("common"), "shared").unwrap();
+    t.write("timeout: no\n/Intel\nif_arch: x86-64\nprotocol: linux\npath: boot():/common\n/Arm\nif_arch: aarch64\nprotocol: linux\npath: boot():/common\n");
+    let report = verification_report(&t, true, &["--target", X86, "--target", ARM]);
+    let defaults = report["verification"]["defaults"].as_array().unwrap();
+    assert_eq!(defaults.len(), 2);
+    assert_eq!(report["verification"]["coverage"]["unchecked_files"], 1);
+    let refs = report["diagnostics"][0]["references"].as_array().unwrap();
+    assert_eq!(refs.len(), 2);
+    for (target, entry) in [(ARM, "Arm"), (X86, "Intel")] {
+        let selected = defaults.iter().find(|d| d["target"] == target).unwrap();
+        assert_eq!(selected["entry"], entry);
+        assert_eq!(selected["status"], "implicit");
+        assert_eq!(selected["autoboot_disabled"], true);
+        let reference = refs.iter().find(|r| r["target"] == target).unwrap();
+        assert_eq!(reference["entry"], entry);
+        assert_eq!(reference["is_default"], true);
+    }
+}
+
+#[test]
+fn verification_distinguishes_directory_missing_and_implicit_defaults() {
+    let t = Trial::new();
+    let entries = "/+Group\n//Other\nprotocol: linux\npath: boot():/absent\n";
+    for (header, status, directory) in [
+        ("default_entry: Group\n", "resolved", true),
+        ("default_entry: Missing\n", "unresolved", false),
+        ("", "implicit", true),
+    ] {
+        t.write(&format!("{header}{entries}"));
+        let report = verification_report(&t, false, &[]);
+        let selected = &report["verification"]["defaults"][0];
+        let list = t.ok(&["menu", "list", "--json"]);
+        let list: serde_json::Value = serde_json::from_slice(&list.stdout).unwrap();
+        assert_eq!(selected["status"], status);
+        assert_eq!(selected["directory"], directory);
+        assert_eq!(list["result"]["default"]["directory"], directory);
+        assert_eq!(list["result"]["default"]["status"], status);
+        let missing = report["diagnostics"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|d| d["code"] == "missing_file")
+            .unwrap();
+        assert_eq!(missing["references"][0]["is_default"], false);
+    }
+}
+
+#[test]
+fn verification_distinguishes_global_files_remote_and_unresolved_references() {
+    let t = Trial::new();
+    t.write("wallpaper: boot():/art.bmp\n/Remote\nprotocol: linux\npath: tftp():/elsewhere\n/Other\nprotocol: linux\npath: boot(9):/missing\n");
+    let report = verification_report(&t, false, &[]);
+    let coverage = &report["verification"]["coverage"];
+    assert_eq!(coverage["missing_references"], 1);
+    assert_eq!(coverage["remote_references"], 1);
+    assert_eq!(coverage["unresolved_references"], 1);
+    let wallpaper = report["diagnostics"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|d| d["code"] == "missing_file")
+        .unwrap();
+    assert_eq!(wallpaper["references"][0]["role"], "wallpaper");
+    assert!(wallpaper["references"][0]["entry"].is_null());
+    assert_eq!(wallpaper["references"][0]["is_default"], false);
+}
+
+#[test]
+fn plain_check_stays_concise_and_verification_reports_coverage() {
+    let t = Trial::new();
+    let out = t.ok(&["menu", "check", "--json"]);
+    let static_check: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert!(static_check["result"].get("verification").is_none());
+    let out = t.ok(&["menu", "check", "--verify"]);
+    let text = String::from_utf8_lossy(&out.stdout);
+    assert!(text.contains("Trial/linux (resolved)"), "{text}");
+    assert!(text.contains("4 verified"), "{text}");
+    let report = verification_report(&t, true, &[]);
+    assert_eq!(report["verification"]["coverage"]["verified_files"], 4);
+}
+
+#[test]
+fn shared_initrd_keeps_gzip_marker_and_hides_adjacent_command_lines() {
+    let t = Trial::new();
+    fs::write(t.boot().join("kernel"), "kernel").unwrap();
+    let kernel = hash_bytes(b"kernel");
+    t.write(&format!("/Linux\nprotocol: linux\npath: boot():/kernel#{kernel}\nmodule_path: $boot():/initrd.gz\ncmdline: private-argument\n/Backup\nprotocol: linux\npath: boot():/kernel#{kernel}\nmodule_path: $boot():/initrd.gz\n"));
+    let out = t.fail(&["menu", "check", "--verify"]);
+    let text = String::from_utf8_lossy(&out.stderr);
+    assert!(text.contains("Linux (default) · initramfs"), "{text}");
+    assert!(text.contains("Backup · initramfs"), "{text}");
+    assert!(text.contains("$boot():/initrd.gz"), "{text}");
+    assert!(
+        !text.contains("private-argument") && !text.contains(&kernel.to_string()),
+        "{text}"
+    );
+}
+
+#[test]
+fn verification_requires_one_error_per_malformed_digest_including_optional_files() {
+    let t = Trial::new();
+    fs::write(t.boot().join("image"), b"image").unwrap();
+    let good = hash_bytes(b"image");
+    let efi = format!("/EFI\nprotocol: efi\npath: boot():/image#{good}\n");
+    for menu in [
+        format!("{efi}bootsmith_recovery_addon: boot():/image#bad\n"),
+        format!("wallpaper: boot():/image#bad\n{efi}"),
+        format!("global_dtb: boot():/image#bad\n{efi}"),
+        "/Kernel\nprotocol: linux\npath: boot():/image#bad\n".into(),
+        format!(
+            "global_dtb: boot():/image#bad\n/Kernel\nprotocol: linux\npath: boot():/image#{good}\n"
+        ),
+    ] {
+        t.write(&menu);
+        let report = verification_report(&t, false, &[]);
+        assert_eq!(report["counts"]["errors"], 1, "{report}");
+        let mut findings = report["diagnostics"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|d| d["code"] == "invalid_digest");
+        let finding = findings.next().unwrap();
+        assert_eq!(finding["severity"], "error");
+        assert_eq!(finding["span"]["start"], menu.find("#bad").unwrap());
+        assert!(findings.next().is_none(), "{report}");
+        assert_eq!(report["verification"]["coverage"]["failed_files"], 1);
+        assert_eq!(report["verification"]["coverage"]["verified_files"], 0);
+    }
+    t.write(&format!("wallpaper: boot():/image#bad\n{efi}"));
+    t.ok(&["menu", "check"]);
+}
+
+#[test]
+fn verification_keeps_macro_provenance_for_add_on_digests_across_targets() {
+    let t = Trial::new();
+    fs::write(t.boot().join("image"), b"image").unwrap();
+    let mut menu = format!(
+        "/EFI\nprotocol: efi\npath: boot():/image#{}\n",
+        hash_bytes(b"image")
+    );
+    menu.push_str("bootsmith_recovery_addon: boot():/image${SUFFIX}\n${SUFFIX}=#bad\n");
+    t.write(&menu);
+    let report = verification_report(&t, false, &["--target", X86, "--target", ARM]);
+    let diagnostics = report["diagnostics"].as_array().unwrap();
+    assert_eq!(diagnostics.len(), 1, "{report}");
+    let d = &diagnostics[0];
+    assert_eq!(d["code"], "invalid_digest");
+    assert_eq!(d["targets"].as_array().unwrap().len(), 2);
+    assert_eq!(d["span"]["start"], menu.find("${SUFFIX}").unwrap());
+    assert!(
+        d["related"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|r| r["label"] == "macro definition")
+    );
+    assert_eq!(report["verification"]["coverage"]["failed_files"], 1);
+}
+
+#[test]
+fn verification_accounts_for_unusable_locators_and_independent_entries() {
+    let t = Trial::new();
+    fs::write(t.boot().join("image"), b"image").unwrap();
+    let good = hash_bytes(b"image");
+    let efi = format!("/EFI\nprotocol: efi\npath: boot():/image#{good}\n");
+    for menu in [
+        format!("/Empty\nprotocol: linux\npath: boot():/#{good}\n{efi}"),
+        format!("{efi}bootsmith_recovery_addon: garbage\n"),
+        format!("/Disk\nprotocol: linux\npath: hdd(1x:1):/image\n{efi}"),
+    ] {
+        t.write(&menu);
+        let report = verification_report(&t, false, &[]);
+        let coverage = &report["verification"]["coverage"];
+        assert_eq!(coverage["verified_files"], 1, "{report}");
+        assert_eq!(coverage["unresolved_references"], 1, "{report}");
+        assert_eq!(report["counts"]["errors"], 1, "{report}");
+        assert!(
+            report["diagnostics"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|d| d["code"] == "invalid_uri")
+        );
+    }
+
+    t.write(&format!(
+        "/Invalid\nif_arch: {}é\nprotocol: linux\npath: boot():/absent\n{efi}",
+        "x".repeat(4094)
+    ));
+    let report = verification_report(&t, false, &[]);
+    assert_eq!(report["verification"]["coverage"]["verified_files"], 1);
+    assert_eq!(report["verification"]["coverage"]["missing_references"], 0);
+    assert!(
+        report["diagnostics"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|d| d["code"] == "invalid_condition")
+    );
+}
+
+#[test]
+fn verification_bounds_unselectable_entry_labels_and_preserves_alias_order() {
+    let t = Trial::new();
+    fs::write(t.boot().join("image"), b"image").unwrap();
+    let modules =
+        "module_path: boot():/image\nmodule_path: boot(1):/image\nmodule_path: boot():/image\n";
+    t.write(&format!(
+        "/{}\nprotocol: linux\npath: boot():/image#{}\n{}",
+        "é".repeat(8192),
+        hash_bytes(b"image"),
+        modules.repeat(200)
+    ));
+    let report = verification_report(&t, true, &[]);
+    let refs = report["diagnostics"][0]["references"].as_array().unwrap();
+    assert_eq!(refs.len(), 600);
+    assert!(
+        refs.iter()
+            .all(|r| r["entry"] == "Entry at line 1" && r["is_default"] == true)
+    );
+    assert!(
+        refs.windows(2)
+            .all(|pair| pair[0]["span"]["start"].as_u64() < pair[1]["span"]["start"].as_u64())
+    );
+    let output = t.ok(&["menu", "check", "--verify"]);
+    assert!(output.stderr.len() < 128 * 1024);
+    assert!(String::from_utf8_lossy(&output.stderr).contains("Entry at line 1 (default)"));
+}

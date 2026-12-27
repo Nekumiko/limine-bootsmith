@@ -1,8 +1,9 @@
 use std::collections::HashSet;
 
 use super::super::semantic::{
-    Architecture, EntryKind, EntryRef, FileRole, Firmware, IgnoreReason, OptionDisposition,
-    OptionOccurrence, SemanticConfig, Timeout, architecture_tokens, read_unsigned,
+    Architecture, EntryKind, EntryRef, FileOccurrence, FileRole, Firmware, IgnoreReason,
+    OptionDisposition, OptionOccurrence, SemanticConfig, SemanticErrorKind, Timeout, UriError,
+    architecture_tokens, read_unsigned,
 };
 use super::{Finding, Findings, Severity, uri};
 
@@ -17,6 +18,9 @@ pub(super) fn check(view: &SemanticConfig, findings: &mut Findings<'_>) {
     let global_dtb_ok = global_dtb
         .is_none_or(|option| !riscv || check_uri(option, ResourceUse::Required, findings));
     for file in view.global_files() {
+        if findings.verifying {
+            check_file_syntax(file, findings);
+        }
         if matches!(file.role(), FileRole::Wallpaper | FileRole::Font) {
             check_uri(file.option(), ResourceUse::MenuDecoration, findings);
         }
@@ -31,6 +35,11 @@ pub(super) fn check(view: &SemanticConfig, findings: &mut Findings<'_>) {
             match entry.visible() {
                 Ok(true) => {
                     lint_options(entry.options(), findings);
+                    if findings.verifying {
+                        for file in entry.file_occurrences() {
+                            check_file_syntax(file, findings);
+                        }
+                    }
                     if check_leaf(entry, global_dtb, riscv, findings) {
                         bootable.insert(entry.source_line());
                     }
@@ -298,6 +307,25 @@ fn check_bios_fields(entry: EntryRef<'_>, findings: &mut Findings<'_>) -> bool {
     valid
 }
 
+// Verification requires a usable locator and digest even for resources
+// Limine can skip. Use the same parsed occurrence as the disk resolver.
+fn check_file_syntax(file: FileOccurrence<'_>, findings: &mut Findings<'_>) {
+    if let Err(error) = file.strict() {
+        let code = match error.kind {
+            SemanticErrorKind::Uri(UriError::Digest) => "invalid_digest",
+            _ => "invalid_uri",
+        };
+        let option = file.option();
+        let finding = Finding::new(
+            code,
+            Severity::Error,
+            format!("{}: {}", option.key(), error.kind),
+        )
+        .with_origin(error.origin);
+        findings.add(with_entry(finding, option));
+    }
+}
+
 enum ResourceUse {
     Required,
     MenuDecoration,
@@ -324,6 +352,11 @@ fn check_uri(
     } else {
         (Severity::Warning, "")
     };
+    // Keep the bootability decision independent from verification severity.
+    // The strict diagnostic already carries this occurrence's source origin.
+    if findings.verifying && option.file().is_some_and(|file| file.strict().is_err()) {
+        return severity != Severity::Error;
+    }
     let origin = issue
         .span
         .map_or_else(|| option.origin(), |span| option.value_origin(span));

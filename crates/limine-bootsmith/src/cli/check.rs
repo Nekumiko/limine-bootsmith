@@ -1,7 +1,8 @@
+mod verify;
+
 use std::collections::BTreeSet;
 use std::fs::{self, File};
 use std::io::{self, Read, Write};
-
 use std::path::Path;
 use std::process::ExitCode;
 use std::sync::Arc;
@@ -16,14 +17,13 @@ use limine_config::{
 use miette::{GraphicalReportHandler, LabeledSpan, MietteDiagnostic, NamedSource, Report};
 use rustix::fs::{Mode, OFlags};
 use serde::Serialize;
-use serde_json::json;
 
+use self::verify::{Reference, Verification, verify_files};
 use super::{
     Outcome,
     args::{Color, Invocation},
     output::{
-        UsageError, color_choice, diagnostic_theme, json_line, json_path, safe_source, terminal,
-        write_output,
+        UsageError, color_choice, diagnostic_theme, json_path, safe_source, terminal, write_output,
     },
 };
 use limine_bootsmith_system::application::{Check, settings::Settings};
@@ -69,14 +69,25 @@ fn execute(args: &Invocation, check: &Check) -> Outcome<ExitCode> {
     } else {
         read_file(source, settings.as_ref().map(|s| s.boot.as_path()))?
     };
-    let mut report = check::check(&bytes, mode);
-    if check.verify
-        && let Some(settings) = &settings
-        && let Some(text) = report.source
-    {
-        verify_files(settings, text, &targets, &mut report)?;
+    let (report, verification) = if check.verify {
+        verify_files(
+            settings
+                .as_ref()
+                .ok_or("verification requires installed settings")?,
+            &bytes,
+            &targets,
+        )?
+    } else {
+        (check::check(&bytes, mode), None)
+    };
+    let verification = verification.as_ref();
+    let mut counts = Counts::default();
+    for (diagnostic, _) in diagnostics(&report, verification) {
+        match diagnostic.finding.severity {
+            Severity::Error => counts.errors += 1,
+            Severity::Warning => counts.warnings += 1,
+        }
     }
-    let counts = Counts::from_report(&report);
     let failed = counts.errors > 0 || check.warnings_as_errors && counts.warnings > 0;
     let targets: Vec<_> = targets.iter().map(ToString::to_string).collect();
     let mode = if check.syntax_only {
@@ -91,24 +102,46 @@ fn execute(args: &Invocation, check: &Check) -> Outcome<ExitCode> {
             source: &name,
             mode,
             targets: &targets,
-            diagnostics: report
-                .diagnostics
-                .iter()
+            verification,
+            diagnostics: diagnostics(&report, verification)
                 .map(JsonDiagnostic::from)
                 .collect(),
             counts,
         };
-        let value = if failed {
-            json!({"schema_version": 1, "status": "error", "error": {
-                "code": "config_check_failed", "message": "configuration check failed", "details": report,
-            }})
+        let response = if failed {
+            JsonResponse::Error {
+                schema_version: 1,
+                error: JsonFailure {
+                    code: "config_check_failed",
+                    message: "configuration check failed",
+                    details: report,
+                },
+            }
         } else {
-            json!({"schema_version": 1, "status": "ok", "result": report})
+            JsonResponse::Ok {
+                schema_version: 1,
+                result: report,
+            }
         };
-        let mut output = io::stdout().lock();
-        write_result(json_line(&mut output, &value).and_then(|()| output.flush()))?;
+        // Stream large reference lists without constructing a second JSON
+        // tree and an encoded copy of the complete report.
+        let mut output = io::BufWriter::new(io::stdout().lock());
+        write_result(
+            serde_json::to_writer(&mut output, &response)
+                .map_err(io::Error::from)
+                .and_then(|()| output.write_all(b"\n"))
+                .and_then(|()| output.flush()),
+        )?;
     } else {
-        render_human(&name, &report, counts, mode, &targets, args.color)?;
+        render_human(
+            &name,
+            &report,
+            verification,
+            counts,
+            mode,
+            &targets,
+            args.color,
+        )?;
     }
     Ok(if failed {
         ExitCode::FAILURE
@@ -117,114 +150,15 @@ fn execute(args: &Invocation, check: &Check) -> Outcome<ExitCode> {
     })
 }
 
-fn verify_files(
-    settings: &Settings,
-    text: &str,
-    targets: &[BootTarget],
-    report: &mut CheckReport<'_>,
-) -> Outcome<()> {
-    use limine_bootsmith_core::deployment::ManagedDigests;
-    use limine_config::{
-        Document,
-        semantic::{AuthoredDigest, ResourceRef},
-    };
-    let Ok(document) = Document::parse(text) else {
-        return Ok(());
-    };
-    let resolver = settings.resolver(targets)?;
-    let inventory = ManagedDigests::read(&settings.boot, &settings.config)?;
-    for &target in targets {
-        let Ok(view) = document.semantic(target) else {
-            continue;
-        };
-        for file in view.files() {
-            if let Some(entry) = file.option().entry()
-                && !entry.visible()?
-            {
-                continue;
-            }
-            // Invalid URIs already have a source diagnostic from the static pass.
-            let Ok(locator) = file.checksum_target() else {
-                continue;
-            };
-            let path = locator.path();
-            let mut add = |code, severity, message| {
-                report.diagnostics.push(CheckDiagnostic {
-                    finding: check::Finding {
-                        code,
-                        severity,
-                        message,
-                        span: Some(file.origin().line),
-                        related: vec![],
-                    },
-                    targets: vec![target],
-                })
-            };
-            if matches!(locator.resource(), ResourceRef::Tftp(_)) {
-                add(
-                    "remote_file",
-                    Severity::Warning,
-                    format!("{path} is remote and was not verified"),
-                );
-                continue;
-            }
-            let binding = match resolver.bind_existing(target, locator) {
-                Ok(Some(binding)) => binding,
-                Ok(None) => {
-                    add(
-                        "missing_file",
-                        Severity::Error,
-                        format!("{path} is missing from its bound volume"),
-                    );
-                    continue;
-                }
-                Err(error) => {
-                    add(
-                        "unresolved_file",
-                        Severity::Error,
-                        format!("cannot resolve {path}: {error}"),
-                    );
-                    continue;
-                }
-            };
-            let digest = match binding.hash() {
-                Ok(digest) => digest,
-                Err(error) => {
-                    add(
-                        "unreadable_file",
-                        Severity::Error,
-                        format!("cannot read {path}: {error}"),
-                    );
-                    continue;
-                }
-            };
-            match inventory.expected(binding.identity()) {
-                Ok(Some(expected)) if expected != digest => add(
-                    "inventory_mismatch",
-                    Severity::Error,
-                    format!(
-                        "{path} differs from its managed inventory. Rebuild the kernel or redeploy the original manifest"
-                    ),
-                ),
-                Err(error) => add("unresolved_inventory", Severity::Error, error.to_string()),
-                _ => {}
-            }
-            match file.authored_digest()? {
-                AuthoredDigest::Missing => add(
-                    "missing_checksum",
-                    Severity::Warning,
-                    format!("{path} has no menu checksum"),
-                ),
-                AuthoredDigest::Valid(expected) if expected != digest => add(
-                    "checksum_mismatch",
-                    Severity::Error,
-                    format!("{path} differs from its menu checksum"),
-                ),
-                _ => {}
-            }
-        }
-    }
-    Ok(())
+fn diagnostics<'a>(
+    report: &'a CheckReport<'_>,
+    verification: Option<&'a Verification>,
+) -> impl Iterator<Item = (&'a CheckDiagnostic, &'a [Reference])> {
+    report.diagnostics.iter().map(|d| (d, &[][..])).chain(
+        verification
+            .into_iter()
+            .flat_map(|v| v.issues.iter().map(|(d, refs)| (d, refs.as_slice()))),
+    )
 }
 
 fn selected_targets(check: &Check, settings: Option<&Settings>) -> Outcome<Vec<BootTarget>> {
@@ -311,29 +245,37 @@ enum ReportMode {
     Semantic,
 }
 
-#[derive(Clone, Copy, Serialize)]
+#[derive(Default, Clone, Copy, Serialize)]
 struct Counts {
     errors: usize,
     warnings: usize,
 }
 
-impl Counts {
-    fn from_report(report: &CheckReport<'_>) -> Self {
-        let errors = report
-            .diagnostics
-            .iter()
-            .filter(|diagnostic| diagnostic.finding.severity == Severity::Error)
-            .count();
-        Self {
-            errors,
-            warnings: report.diagnostics.len() - errors,
-        }
-    }
+#[derive(Serialize)]
+#[serde(tag = "status", rename_all = "snake_case")]
+enum JsonResponse<'a> {
+    Ok {
+        schema_version: u32,
+        result: JsonReport<'a>,
+    },
+    Error {
+        schema_version: u32,
+        error: JsonFailure<'a>,
+    },
+}
+
+#[derive(Serialize)]
+struct JsonFailure<'a> {
+    code: &'static str,
+    message: &'static str,
+    details: JsonReport<'a>,
 }
 
 #[derive(Serialize)]
 struct JsonReport<'a> {
     source: &'a str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    verification: Option<&'a Verification>,
     mode: ReportMode,
     targets: &'a [String],
     diagnostics: Vec<JsonDiagnostic<'a>>,
@@ -342,6 +284,8 @@ struct JsonReport<'a> {
 
 #[derive(Serialize)]
 struct JsonDiagnostic<'a> {
+    #[serde(skip_serializing_if = "<[Reference]>::is_empty")]
+    references: &'a [Reference],
     code: &'static str,
     severity: JsonSeverity,
     message: &'a str,
@@ -378,10 +322,11 @@ impl From<TextRange> for JsonSpan {
     }
 }
 
-impl<'a> From<&'a CheckDiagnostic> for JsonDiagnostic<'a> {
-    fn from(diagnostic: &'a CheckDiagnostic) -> Self {
+impl<'a> From<(&'a CheckDiagnostic, &'a [Reference])> for JsonDiagnostic<'a> {
+    fn from((diagnostic, references): (&'a CheckDiagnostic, &'a [Reference])) -> Self {
         let finding = &diagnostic.finding;
         Self {
+            references,
             code: finding.code,
             severity: match finding.severity {
                 Severity::Error => JsonSeverity::Error,
@@ -405,6 +350,7 @@ impl<'a> From<&'a CheckDiagnostic> for JsonDiagnostic<'a> {
 fn render_human(
     name: &str,
     report: &CheckReport<'_>,
+    verification: Option<&Verification>,
     counts: Counts,
     mode: ReportMode,
     targets: &[String],
@@ -418,7 +364,13 @@ fn render_human(
     ));
     let name = terminal(name);
     let source: Option<Arc<str>> = report.source.map(|source| Arc::from(safe_source(source)));
-    for diagnostic in &report.diagnostics {
+    let line_breaks = report
+        .source
+        .filter(|_| verification.is_some())
+        .into_iter()
+        .flat_map(|text| text.match_indices('\n').map(|(index, _)| index))
+        .collect::<Vec<_>>();
+    for (diagnostic, references) in diagnostics(report, verification) {
         let finding = &diagnostic.finding;
         let mut annotation = MietteDiagnostic::new(terminal(&finding.message))
             .with_code(finding.code)
@@ -426,7 +378,16 @@ fn render_human(
                 Severity::Error => miette::Severity::Error,
                 Severity::Warning => miette::Severity::Warning,
             });
-        if !diagnostic.targets.is_empty() {
+        if !references.is_empty() {
+            let mut context = String::new();
+            for reference in references {
+                if !context.is_empty() {
+                    context.push('\n');
+                }
+                context.push_str(&reference.display(targets.len() > 1, &line_breaks));
+            }
+            annotation = annotation.with_help(context);
+        } else if !diagnostic.targets.is_empty() {
             annotation = annotation.with_help(format!(
                 "Targets: {}",
                 diagnostic
@@ -437,7 +398,11 @@ fn render_human(
                     .join(", ")
             ));
         }
-        let mut report = if source.is_some() {
+        // File diagnostics already name every consumer and its source line.
+        // Avoid printing adjacent command lines and long hexadecimal digests.
+        let report = if let Some(source) = &source
+            && references.is_empty()
+        {
             annotation = annotation.with_labels(
                 finding
                     .span
@@ -450,18 +415,52 @@ fn render_human(
                             .map(|related| label(related.span, related.label)),
                     ),
             );
-            Report::new(annotation)
+            Report::new(annotation).with_source_code(NamedSource::new(&name, Arc::clone(source)))
         } else {
             Report::new(annotation)
         };
-        if let Some(source) = &source {
-            report = report.with_source_code(NamedSource::new(&name, Arc::clone(source)));
-        }
         let mut rendered = String::new();
         handler
             .render_report(&mut rendered, report.as_ref())
             .map_err(|_| io::Error::other("could not render configuration diagnostic"))?;
         write_result(write!(errors, "{rendered}"))?;
+    }
+    if let Some(verification) = verification {
+        write_result(writeln!(output, "Menu     {name}"))?;
+        for default in &verification.defaults {
+            write_result(writeln!(output, "Target   {}", default.target))?;
+            write_result(writeln!(output, "Default  {}", default.selection.display()))?;
+        }
+        let c = &verification.coverage;
+        let mut files = vec![format!("{} verified", c.verified_files)];
+        if c.unchecked_files > 0 {
+            files.push(format!("{} without a digest", c.unchecked_files));
+        }
+        if c.failed_files > 0 {
+            files.push(format!("{} failed", c.failed_files));
+        }
+        write_result(writeln!(output, "Files    {}", files.join(", ")))?;
+        let mut skipped = Vec::new();
+        for (n, label) in [
+            (c.missing_references, "missing"),
+            (c.unresolved_references, "unresolved"),
+            (c.remote_references, "remote"),
+        ] {
+            if n > 0 {
+                skipped.push(format!("{n} {label}"));
+            }
+        }
+        if !skipped.is_empty() {
+            write_result(writeln!(output, "Other references  {}", skipped.join(", ")))?;
+        }
+        return write_result(writeln!(
+            output,
+            "{} error{}, {} warning{}",
+            counts.errors,
+            if counts.errors == 1 { "" } else { "s" },
+            counts.warnings,
+            if counts.warnings == 1 { "" } else { "s" }
+        ));
     }
     let scope = match mode {
         ReportMode::SyntaxOnly => "syntax only".into(),

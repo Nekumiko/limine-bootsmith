@@ -12,6 +12,7 @@ use super::{
 };
 
 use limine_bootsmith_system::application::inspection::{managed_id, select};
+
 fn invalid_kind(kind: EntryKind<'_>) -> bool {
     matches!(
         kind,
@@ -23,13 +24,13 @@ fn entry_path(view: &SemanticConfig, entry: EntryRef<'_>) -> Option<String> {
     if invalid_kind(entry.kind()) {
         return None;
     }
-    let path = cli_path(view.path_for(entry).ok()?)?;
+    let path = cli_path(&view.path_for(entry).ok()?)?;
     let selector = path.parse().ok()?;
     let selected = view.lookup_entry(&selector).ok().flatten()?;
     (entry.origin() == selected.origin() && matches!(entry.visible(), Ok(true))).then_some(path)
 }
 
-fn cli_path(selector: DefaultEntrySelector) -> Option<String> {
+pub(super) fn cli_path(selector: &DefaultEntrySelector) -> Option<String> {
     let mut path = selector.to_string();
     if path.starts_with('-') {
         path.insert(0, '\\');
@@ -37,6 +38,61 @@ fn cli_path(selector: DefaultEntrySelector) -> Option<String> {
         path.parse::<DefaultEntrySelector>().ok()?;
     }
     Some(path)
+}
+
+#[derive(serde::Serialize)]
+pub(super) struct MenuDefault {
+    status: &'static str,
+    selector: Option<String>,
+    entry: Option<String>,
+    title: Option<String>,
+    directory: bool,
+    autoboot_disabled: bool,
+    #[serde(skip)]
+    pub(super) line: Option<limine_config::TextRange>,
+}
+
+impl MenuDefault {
+    pub(super) fn read(view: &SemanticConfig) -> Self {
+        let (status, selector, row) = match view.default_row() {
+            DefaultEntry::Resolved { selector, entry } => {
+                ("resolved", Some(selector.value.to_string()), Some(entry))
+            }
+            DefaultEntry::Unresolved { value, .. } => ("unresolved", Some(value.into()), None),
+            DefaultEntry::Absent => match view.visible_rows().next().transpose() {
+                Ok(first) => ("implicit", None, first),
+                Err(_) => ("unresolved", None, None),
+            },
+            _ => ("unresolved", None, None),
+        };
+        let entry = row.and_then(|entry| entry_path(view, entry));
+        Self {
+            status,
+            selector: selector.or_else(|| entry.clone()),
+            entry,
+            title: row.map(|entry| entry.title().into()),
+            directory: row.is_some_and(EntryRef::is_directory),
+            autoboot_disabled: view.autoboot_timeout() == Timeout::Disabled,
+            line: row.map(|entry| entry.origin().line),
+        }
+    }
+
+    pub(super) fn display(&self) -> String {
+        let name = self
+            .entry
+            .as_ref()
+            .or(self.selector.as_ref())
+            .or(self.title.as_ref())
+            .map_or("none", String::as_str);
+        let mut text = format!("{} ({})", terminal(name), self.status);
+        if self.directory {
+            text.push_str(" · directory");
+        }
+        if self.autoboot_disabled {
+            text.push_str(" · autoboot disabled");
+        }
+        text
+    }
 }
 
 pub(super) fn inspect_list(view: &SemanticConfig) -> Outcome<ResultOutput> {
@@ -49,31 +105,9 @@ pub(super) fn inspect_list(view: &SemanticConfig) -> Outcome<ResultOutput> {
         });
     let mut human = String::new();
     let mut entries = Vec::new();
-    let default = match view.default_entry() {
-        DefaultEntry::Resolved { selector, entry } => json!({
-            "status": "resolved", "selector": selector.value.to_string(), "entry": entry_path(view, entry)
-        }),
-        DefaultEntry::Unresolved { value, .. } => {
-            json!({"status": "unresolved", "selector": value})
-        }
-        _ => {
-            let first = view.visible_rows().next().and_then(Result::ok);
-            json!({"status": "implicit", "selector": first.and_then(|entry| entry_path(view, entry)),
-                "title": first.map(EntryRef::title)})
-        }
-    };
+    let default = MenuDefault::read(view);
     let heading = Style::new().fg_color(Some(AnsiColor::Cyan.into())).bold();
-    let selected = default["entry"]
-        .as_str()
-        .or(default["selector"].as_str())
-        .or(default["title"].as_str())
-        .unwrap_or("none");
-    writeln!(
-        human,
-        "{heading}Default{heading:#}  {} ({})",
-        terminal(selected),
-        default["status"].as_str().unwrap()
-    )?;
+    writeln!(human, "{heading}Default{heading:#}  {}", default.display())?;
     for (entry, selector) in view.entry_selectors() {
         let visibility = match entry.visible() {
             Ok(true) if invalid_kind(entry.kind()) => "invalid",
@@ -83,6 +117,7 @@ pub(super) fn inspect_list(view: &SemanticConfig) -> Outcome<ResultOutput> {
         };
         let selector = selector
             .filter(|_| visibility == "visible")
+            .as_ref()
             .and_then(cli_path);
         let id = managed_id(entry)
             .filter(|id| ids.get(id) == Some(&1))

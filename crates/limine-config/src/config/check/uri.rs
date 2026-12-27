@@ -57,10 +57,11 @@ pub(super) fn inspect(bytes: &[u8]) -> Option<UriIssue> {
         return Some(invalid("expected ): followed by an absolute URI path"));
     };
     let path = &rest[close + 3..];
-    if path.is_empty() {
+    let suffix = path.iter().rposition(|&byte| byte == b'#');
+    if path.is_empty() || suffix == Some(0) {
         return Some(invalid("URI path is empty"));
     }
-    if let Some(hash) = path.iter().rposition(|&byte| byte == b'#') {
+    if let Some(hash) = suffix {
         let digest = &path[hash + 1..];
         if digest.len() != 128 || !digest.iter().all(u8::is_ascii_hexdigit) {
             let start = open + 1 + close + 3 + hash;

@@ -350,7 +350,7 @@ pub(super) enum Menu {
     Check {
         #[command(flatten)]
         options: Check,
-        /// Read local files and compare their checksums with the menu and managed inventory.
+        /// Compare local files with menu and inventory checksums. Show defaults and affected entries.
         #[arg(long, conflicts_with = "syntax_only")]
         verify: bool,
     },
