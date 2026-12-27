@@ -1,4 +1,32 @@
 //! Limine's target-specific interpretation of an authored configuration.
+//!
+//! Build a [SemanticConfig] with [Document::semantic] for each [BootTarget].
+//! An [EntryRef] borrows that view. It can name a different physical line on
+//! another target even if the expanded titles match. Use [Origin] to find
+//! the authored fields and [ValidationScope] to check shared edits.
+//!
+//! - [DefaultEntry] describes how the selector resolved. [DefaultPolicy]
+//!   controls what happens to it during an edit.
+//! - [edit_entry] applies one change. [EditBatch] tracks entries over
+//!   several changes and checks the resulting candidate at the end.
+//! - [FileOccurrence] retains the source of a file option even when its
+//!   digest is malformed. [FileRef] requires the complete URI to parse.
+//! - [DigestEdits] binds checksum updates to one source revision.
+//!
+//! # Changing a global option
+//!
+//! ```
+//! use limine_config::Document;
+//! use limine_config::semantic::{FieldPatch, Timeout, ValidationScope, set_timeout};
+//!
+//! let doc = Document::parse("timeout: 5\n/Linux\nprotocol: linux\npath: boot():/linux\n")?;
+//! let target = "UEFI/x86-64/x86-64".parse()?;
+//! let scope = ValidationScope::Single(target);
+//! let updated = set_timeout(&doc, &scope, FieldPatch::Set(Timeout::Disabled))?;
+//! let view = updated.semantic(target)?;
+//! assert_eq!(view.timeout()?.unwrap().value, Timeout::Disabled);
+//! # Ok::<(), Box<dyn std::error::Error>>(())
+//! ```
 
 mod checksum;
 mod menu;
@@ -38,15 +66,18 @@ pub use uri::{
     FileUri, FileUriRef, Guid, Resource, ResourceRef, UriError,
 };
 
+/// Maximum value prefix in bytes consumed by Limine.
 pub const MAX_OPTION_BYTES: usize = 4095;
 
 macro_rules! names {
-    ($name:ident { $($variant:ident => $text:literal),+ $(,)? }) => {
+    ($description:literal, $name:ident { $($variant:ident => $text:literal),+ $(,)? }) => {
         #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
         #[non_exhaustive]
-        pub enum $name { $($variant),+ }
+        #[doc = $description]
+        pub enum $name { $(#[doc = $text] $variant),+ }
 
         impl $name {
+            /// Returns the field's spelling without allocating.
             pub const fn as_str(self) -> &'static str {
                 match self { $(Self::$variant => $text),+ }
             }
@@ -69,8 +100,8 @@ macro_rules! names {
     };
 }
 
-names!(Firmware { Uefi => "UEFI", Bios => "BIOS" });
-names!(Architecture {
+names!("Firmware interface reported by Limine.", Firmware { Uefi => "UEFI", Bios => "BIOS" });
+names!("CPU or loader architecture reported by Limine.", Architecture {
     X86_64 => "x86-64",
     Ia32 => "ia-32",
     Aarch64 => "aarch64",
@@ -78,6 +109,7 @@ names!(Architecture {
     LoongArch64 => "loongarch64",
 });
 
+/// Firmware, running CPU and loader architecture used to evaluate a menu.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct BootTarget {
     firmware: Firmware,
@@ -86,6 +118,7 @@ pub struct BootTarget {
 }
 
 impl BootTarget {
+    /// Combine the three target components. Check compatibility with `is_supported`.
     pub const fn new(firmware: Firmware, cpu: Architecture, loader: Architecture) -> Self {
         Self {
             firmware,
@@ -93,12 +126,15 @@ impl BootTarget {
             loader,
         }
     }
+    /// Firmware interface used to boot.
     pub const fn firmware(self) -> Firmware {
         self.firmware
     }
+    /// Architecture reported by the running CPU.
     pub const fn cpu(self) -> Architecture {
         self.cpu
     }
+    /// Architecture of the Limine executable.
     pub const fn loader(self) -> Architecture {
         self.loader
     }
@@ -117,6 +153,7 @@ impl BootTarget {
         )
     }
 
+    /// Substitution values for this target's built-in macros.
     pub fn macro_context(self) -> MacroContext<'static> {
         MacroContext::new(
             self.cpu.as_str(),
@@ -145,17 +182,22 @@ impl FromStr for BootTarget {
     }
 }
 
+/// Sorted set of at least two distinct environments.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SharedTargets(Vec<BootTarget>);
 
+/// Environments in which a proposed source change must be checked.
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum ValidationScope {
+    /// Evaluate one boot environment.
     Single(BootTarget),
+    /// Evaluate every member of a shared target set.
     Shared(SharedTargets),
 }
 
 impl ValidationScope {
+    /// Sort and deduplicate targets, rejecting fewer than two distinct values.
     pub fn shared(targets: impl IntoIterator<Item = BootTarget>) -> Result<Self, ValueError> {
         let mut targets: Vec<_> = targets.into_iter().collect();
         targets.sort_unstable();
@@ -168,6 +210,7 @@ impl ValidationScope {
         Ok(Self::Shared(SharedTargets(targets)))
     }
 
+    /// Boot environments covered by this result.
     pub fn targets(&self) -> &[BootTarget] {
         match self {
             Self::Single(target) => std::slice::from_ref(target),
@@ -199,13 +242,17 @@ impl ValidationScope {
     }
 }
 
+/// A value violates a Limine field constraint.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Error)]
 #[non_exhaustive]
 pub enum ValueError {
+    /// The named field has an invalid value.
     #[error("invalid {0}")]
     Invalid(&'static str),
+    /// Text cannot be represented as a literal Limine field.
     #[error("text cannot be represented as a literal Limine field")]
     InvalidLiteral,
+    /// Option exceeds Limine's 4095-byte value limit.
     #[error("option exceeds Limine's 4095-byte value limit")]
     TooLong,
 }
@@ -213,80 +260,112 @@ pub enum ValueError {
 /// Links effective values to a physical authored line and its contributing macro uses.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Origin {
+    /// Range of the original physical line.
     pub line: TextRange,
     /// Exact authored byte range when the effective text is one literal piece.
     pub literal: Option<TextRange>,
     /// Byte range in the expanded text, which may end inside a UTF-8 character.
     pub expanded: TextRange,
+    /// Substitutions contributing to the expanded value.
     pub macros: Vec<MacroOrigin>,
 }
 
+/// Locations linking a macro use to its definition.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct MacroOrigin {
+    /// Range of the reference in the authored text.
     pub use_site: TextRange,
+    /// Definition range when a source definition supplies the value.
     pub definition: Option<TextRange>,
 }
 
+/// Interpreted value paired with its source mapping.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Resolved<T> {
+    /// Effective value after interpretation.
     pub value: T,
+    /// Authored location and macro substitutions that produced this value.
     pub origin: Origin,
 }
 
+/// An effective field could not be interpreted.
 #[derive(Debug, Clone, PartialEq, Eq, Error)]
 #[error("{kind} on authored line {origin:?}")]
 pub struct SemanticError {
+    /// Category of the reported problem.
     pub kind: SemanticErrorKind,
+    /// Authored location and macro substitutions that produced this value.
     pub origin: Origin,
 }
 
+/// Reason an expanded field could not be used.
 #[derive(Debug, Clone, PartialEq, Eq, Error)]
 #[non_exhaustive]
 pub enum SemanticErrorKind {
+    /// The 4095-byte option prefix splits a UTF-8 character.
     #[error("the 4095-byte option prefix splits a UTF-8 character")]
     SplitUtf8,
+    /// Invalid Limine file locator.
     #[error(transparent)]
     Uri(#[from] UriError),
+    /// Invalid field contents.
     #[error(transparent)]
     Value(#[from] ValueError),
+    /// Source mapping is ambiguous.
     #[error("source mapping is ambiguous")]
     AmbiguousSource,
 }
 
+/// A requested change failed source or target validation.
 #[derive(Debug, Error)]
 #[non_exhaustive]
 pub enum SemanticEditError {
+    /// The request belongs to a different authored revision.
     #[error("the request belongs to a different authored revision")]
     StaleRevision,
+    /// The selected occurrence belongs to a target outside the edit scope.
     #[error("the request's boot target {0} is outside the validation scope")]
     OutOfScope(BootTarget),
+    /// Expansion failed while evaluating a boot environment.
     #[error("could not expand configuration for {target}: {error}")]
     Expansion {
+        /// Boot environment used for interpretation.
         target: BootTarget,
+        /// Underlying failure.
         #[source]
         error: ExpansionError,
     },
+    /// The requested result cannot be established across the listed targets.
     #[error("{reason} ({})", .targets.iter().map(ToString::to_string).collect::<Vec<_>>().join(", "))]
     Conflict {
+        /// Boot environments covered by this result.
         targets: Vec<BootTarget>,
+        /// Explanation of the conflicting requirements.
         reason: &'static str,
     },
     #[error(
         "the selected default {0} would be removed. Choose --select-default ENTRY or --clear-default"
     )]
+    /// The edit would remove the selected default without a replacement policy.
     RemovedDefault(String),
+    /// Failed to resolve a field required by the edit.
     #[error("{0}")]
     Field(#[from] SemanticError),
+    /// Invalid field contents.
     #[error(transparent)]
     Value(#[from] ValueError),
+    /// Invalid Limine file locator.
     #[error(transparent)]
     Uri(#[from] UriError),
+    /// The underlying syntax edit failed.
     #[error(transparent)]
     Edit(#[from] super::EditError),
+    /// The text exceeds the 32-bit syntax tree size limit.
     #[error(transparent)]
     InputTooLarge(#[from] super::InputTooLarge),
 }
 
+/// Construct a conflict for the affected boot environments.
 pub fn conflict(
     targets: impl IntoIterator<Item = BootTarget>,
     reason: &'static str,
@@ -305,19 +384,31 @@ pub(crate) fn check_revision(document: &Document, revision: u64) -> Result<(), S
     }
 }
 
+/// Boot protocol or structural role of an effective entry.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum EntryKind<'a> {
+    /// Container for nested menu entries.
     Directory,
+    /// Boot a Linux kernel with optional initial RAM disks.
     Linux,
+    /// Start an EFI application from a file.
     EfiChainload,
+    /// Load a kernel using the Limine protocol.
     Limine,
+    /// Load a Multiboot 1 kernel.
     Multiboot1,
+    /// Load a Multiboot 2 kernel.
     Multiboot2,
+    /// Transfer control to another BIOS boot sector.
     BiosChainload,
+    /// Select a firmware boot option.
     EfiBootEntry,
+    /// Protocol name unknown to this interpreter.
     Unsupported(&'a str),
+    /// No protocol was supplied.
     Unspecified,
+    /// The protocol field could not be interpreted.
     InvalidProtocol,
 }
 
@@ -330,25 +421,39 @@ impl EntryKind<'_> {
     }
 }
 
+/// How Limine uses a referenced file.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 #[non_exhaustive]
 pub enum FileRole {
+    /// Executable kernel payload.
     Kernel,
+    /// Initial RAM disk loaded with Linux.
     Initrd,
+    /// Additional payload loaded by the kernel protocol.
     Module,
+    /// EFI application to chainload.
     EfiImage,
+    /// Supplementary image for recovery.
     RecoveryAddon,
+    /// Hardware description blob.
     DeviceTree,
+    /// Menu background image.
     Wallpaper,
+    /// Terminal glyph data.
     Font,
 }
 
+/// Disposition of one option after precedence and protocol checks.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum OptionStatus {
+    /// This occurrence contributes to the result.
     Effective,
+    /// Another occurrence takes precedence.
     Shadowed,
+    /// This option does not apply in the current context.
     Ignored,
+    /// The library does not assign semantics to this option.
     Uninterpreted,
 }
 
@@ -394,17 +499,22 @@ pub struct SemanticConfig {
     globals: Range<usize>,
 }
 
+/// A parse diagnostic after expansion, mapped back to source.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SemanticErrorRecord {
+    /// Reported problem in the expanded view.
     pub diagnostic: super::Diagnostic,
+    /// Authored location and macro substitutions that produced this value.
     pub origin: Origin,
 }
 
 impl Document {
+    /// Expand for one target and index its entries and options.
     pub fn semantic(&self, target: BootTarget) -> Result<SemanticConfig, ExpansionError> {
         self.semantic_with_limit(target, MacroContext::DEFAULT_MAX_OUTPUT_BYTES)
     }
 
+    /// Build a target view with an explicit expanded byte budget.
     pub fn semantic_with_limit(
         &self,
         target: BootTarget,
@@ -462,20 +572,25 @@ impl SemanticConfig {
         view.index_option_dispositions();
         view
     }
+    /// Boot environment used for interpretation.
     pub fn target(&self) -> BootTarget {
         self.target
     }
+    /// Substituted source used for this view's byte offsets.
     pub fn expanded_text(&self) -> &str {
         &self.text
     }
+    /// Expanded parse failures mapped to authored locations.
     pub fn diagnostics(&self) -> &[SemanticErrorRecord] {
         &self.diagnostics
     }
 
+    /// Every entry in source order, including descendants.
     pub fn entries(&self) -> impl Iterator<Item = EntryRef<'_>> {
         (0..self.entries.len()).map(|index| EntryRef { view: self, index })
     }
 
+    /// Top-level entries in menu order.
     pub fn roots(&self) -> impl Iterator<Item = EntryRef<'_>> {
         self.children(None)
     }
@@ -493,14 +608,17 @@ impl SemanticConfig {
         })
     }
 
+    /// Options outside entry bodies.
     pub fn globals(&self) -> impl Iterator<Item = OptionOccurrence<'_>> + Clone {
         self.options_in(self.globals.clone(), None)
     }
 
+    /// File occurrences in global options.
     pub fn global_files(&self) -> impl Iterator<Item = FileOccurrence<'_>> {
         self.globals().filter_map(OptionOccurrence::file)
     }
 
+    /// Global and entry file occurrences before strict URI parsing.
     pub fn files(&self) -> impl Iterator<Item = FileOccurrence<'_>> {
         self.global_files()
             .chain(self.entries().flat_map(EntryRef::file_occurrences))
@@ -681,6 +799,7 @@ impl SemanticConfig {
     }
 }
 
+/// Borrowed entry in one target's expanded menu.
 #[derive(Debug, Clone, Copy)]
 pub struct EntryRef<'a> {
     view: &'a SemanticConfig,
@@ -691,27 +810,34 @@ impl<'a> EntryRef<'a> {
     fn record(self) -> &'a EntryRecord {
         &self.view.entries[self.index]
     }
+    /// Expanded menu title.
     pub fn title(self) -> &'a str {
         self.view.slice(self.record().title)
     }
+    /// Authored location and macro substitutions that produced this value.
     pub fn origin(self) -> Origin {
         self.view.origin(self.record().line, self.record().title)
     }
+    /// Boot environment used for interpretation.
     pub fn target(self) -> BootTarget {
         self.view.target
     }
+    /// Whether the directory carries the expanded marker.
     pub fn expanded(self) -> bool {
         self.record().expanded
     }
+    /// Enclosing entry, or none at the top level.
     pub fn parent(self) -> Option<Self> {
         self.record().parent.map(|index| Self {
             view: self.view,
             index,
         })
     }
+    /// Immediate child entries in menu order.
     pub fn children(self) -> impl Iterator<Item = Self> {
         self.view.children(Some(self.index))
     }
+    /// Whether this entry has child entries.
     pub fn is_directory(self) -> bool {
         self.record().end != self.index + 1
     }
@@ -740,6 +866,7 @@ impl<'a> EntryRef<'a> {
         })
     }
 
+    /// All option occurrences directly in this entry.
     pub fn options(self) -> impl Iterator<Item = OptionOccurrence<'a>> + Clone {
         self.view
             .options_in(self.record().options.clone(), Some(self.index))
@@ -755,13 +882,16 @@ impl<'a> EntryRef<'a> {
             })
     }
 
+    /// Effective protocol name and its source when present.
     pub fn protocol(self) -> Result<Option<Resolved<&'a str>>, SemanticError> {
         resolve_text(self.lookup(&["protocol"]))
     }
+    /// Kernel or loader arguments when supplied.
     pub fn command_line(self) -> Result<Option<Resolved<&'a str>>, SemanticError> {
         resolve_text(self.lookup(&["kernel_cmdline", "cmdline"]))
     }
 
+    /// Classify this entry by structure and protocol.
     pub fn kind(self) -> EntryKind<'a> {
         if self.is_directory() {
             return EntryKind::Directory;
@@ -782,6 +912,7 @@ impl<'a> EntryRef<'a> {
         }
     }
 
+    /// Evaluate whether this entry applies in its boot environment.
     pub fn visible(self) -> Result<bool, SemanticError> {
         let kind = self.kind();
         match (kind, self.target().firmware()) {
@@ -823,10 +954,12 @@ impl<'a> EntryRef<'a> {
         Ok(true)
     }
 
+    /// File options before validating their URI and digest.
     pub fn file_occurrences(self) -> impl Iterator<Item = FileOccurrence<'a>> {
         self.options().filter_map(OptionOccurrence::file)
     }
 
+    /// Parse each file used by this entry, reporting errors individually.
     pub fn files(self) -> impl Iterator<Item = Result<FileRef<'a>, SemanticError>> {
         self.file_occurrences().map(FileOccurrence::strict)
     }
@@ -843,12 +976,15 @@ impl<'a> EntryRef<'a> {
             .transpose()
     }
 
+    /// Kernel file when supplied by the entry.
     pub fn kernel(self) -> Result<Option<Resolved<FileRef<'a>>>, SemanticError> {
         self.singleton(FileRole::Kernel)
     }
+    /// EFI image to chainload.
     pub fn image(self) -> Result<Option<Resolved<FileRef<'a>>>, SemanticError> {
         self.singleton(FileRole::EfiImage)
     }
+    /// Effective device tree file if present.
     pub fn device_tree(self) -> Result<Option<Resolved<FileRef<'a>>>, SemanticError> {
         let local = self.singleton(FileRole::DeviceTree)?;
         if local.is_some() || !self.can_use_device_tree() {
@@ -876,6 +1012,7 @@ impl<'a> EntryRef<'a> {
         }
     }
 
+    /// Initial RAM disks in load order.
     pub fn initrds(self) -> impl Iterator<Item = Result<FileRef<'a>, SemanticError>> {
         self.file_occurrences()
             .filter(|file| file.role() == FileRole::Initrd)
@@ -916,6 +1053,7 @@ fn resolve_text(
         .transpose()
 }
 
+/// One option in an expanded configuration, including shadowed options.
 #[derive(Debug, Clone, Copy)]
 pub struct OptionOccurrence<'a> {
     view: &'a SemanticConfig,
@@ -927,10 +1065,12 @@ impl<'a> OptionOccurrence<'a> {
     fn record(self) -> &'a OptionRecord {
         &self.view.options[self.index]
     }
+    /// Expanded option name.
     pub fn key(self) -> &'a str {
         self.view.slice(self.record().key)
     }
 
+    /// Source mapping for the option name.
     pub fn key_origin(self) -> Origin {
         self.view.origin(self.record().line, self.record().key)
     }
@@ -946,12 +1086,15 @@ impl<'a> OptionOccurrence<'a> {
     pub(super) fn effective_bytes(self) -> &'a [u8] {
         &self.view.text.as_bytes()[indices(self.record().effective)]
     }
+    /// Full substituted value before Limine's option length limit.
     pub fn expanded_value(self) -> &'a str {
         self.view.slice(self.record().value)
     }
+    /// Read the limited value or report a split UTF-8 character.
     pub fn text(self) -> Result<&'a str, SemanticError> {
         self.view.prefix(self.index)
     }
+    /// Authored location and macro substitutions that produced this value.
     pub fn origin(self) -> Origin {
         self.view
             .origin(self.record().line, self.record().effective)
@@ -963,6 +1106,7 @@ impl<'a> OptionOccurrence<'a> {
             range(start + relative.start, start + relative.end),
         )
     }
+    /// Entry containing this option, or none for a global option.
     pub fn entry(self) -> Option<EntryRef<'a>> {
         self.entry.map(|index| EntryRef {
             view: self.view,
@@ -973,11 +1117,13 @@ impl<'a> OptionOccurrence<'a> {
         self.view.lines[self.record().line].source.start().into()
     }
 
+    /// File interpretation when this occurrence has a file role.
     pub fn file(self) -> Option<FileOccurrence<'a>> {
         self.record().file.as_ref().map(|_| FileOccurrence(self))
     }
 }
 
+/// A file-valued option whose URI may still be malformed.
 #[derive(Debug, Clone, Copy)]
 pub struct FileOccurrence<'a>(OptionOccurrence<'a>);
 
@@ -985,18 +1131,23 @@ impl<'a> FileOccurrence<'a> {
     fn record(self) -> &'a FileRecord {
         self.0.record().file.as_ref().expect("file occurrence")
     }
+    /// Purpose of the file in the menu.
     pub fn role(self) -> FileRole {
         self.record().role
     }
+    /// Authored location and macro substitutions that produced this value.
     pub fn origin(self) -> Origin {
         self.0.origin()
     }
+    /// Underlying option including its source mapping.
     pub fn option(self) -> OptionOccurrence<'a> {
         self.0
     }
+    /// Boot environment used for interpretation.
     pub fn target(self) -> BootTarget {
         self.0.view.target
     }
+    /// Whether the occurrence was obtained from this document revision.
     pub fn revision_matches(self, document: &Document) -> bool {
         self.0.view.revision == document.revision
     }
@@ -1008,10 +1159,12 @@ impl<'a> FileOccurrence<'a> {
         })
     }
 
+    /// Resource, path and compression without the digest suffix.
     pub fn checksum_target(self) -> Result<ChecksumTarget<'a>, SemanticError> {
         Ok(self.parsed()?.locator(self.0.text()?))
     }
 
+    /// Distinguish an absent suffix from a valid or malformed digest.
     pub fn authored_digest(self) -> Result<AuthoredDigest<'a>, SemanticError> {
         let parsed = self.parsed()?;
         Ok(match &parsed.suffix {
@@ -1031,6 +1184,7 @@ impl<'a> FileOccurrence<'a> {
         })
     }
 
+    /// Require a valid locator and any supplied digest to parse.
     pub fn strict(self) -> Result<FileRef<'a>, SemanticError> {
         if let AuthoredDigest::Malformed { error, .. } = self.authored_digest()? {
             return Err(error);
@@ -1046,17 +1200,24 @@ impl<'a> FileOccurrence<'a> {
     }
 }
 
+/// State of a digest suffix before repair.
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum AuthoredDigest<'a> {
+    /// No checksum suffix was supplied.
     Missing,
+    /// A parsed BLAKE2b digest.
     Valid(Blake2bDigest),
+    /// A suffix is present but cannot be used as a digest.
     Malformed {
+        /// Original invalid suffix.
         suffix: &'a str,
+        /// Underlying failure.
         error: SemanticError,
     },
 }
 
+/// Validated URI and the occurrence that supplied it.
 #[derive(Debug, Clone, Copy)]
 pub struct FileRef<'a> {
     occurrence: FileOccurrence<'a>,
@@ -1064,15 +1225,19 @@ pub struct FileRef<'a> {
 }
 
 impl<'a> FileRef<'a> {
+    /// Borrow the parsed locator.
     pub fn uri(&self) -> FileUriRef<'_> {
         self.uri
     }
+    /// Return the option from which this file was parsed.
     pub fn occurrence(self) -> FileOccurrence<'a> {
         self.occurrence
     }
+    /// Purpose of the file in the menu.
     pub fn role(self) -> FileRole {
         self.occurrence.role()
     }
+    /// Authored location and macro substitutions that produced this value.
     pub fn origin(self) -> Origin {
         self.occurrence.origin()
     }

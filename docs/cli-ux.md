@@ -117,7 +117,7 @@ repeat run, a missing optional input and a missing required input. For hook
 paths also test closed stdin where no targets are expected and retry after
 interruption. Assert which files changed and which survived.
 
-See the [user guide](guide.md), [Arch hook lifecycle](../packaging/arch/README.md),
+See the [user guide](README.md), [Arch hook lifecycle](hooks.md),
 [hook wrapper](../packaging/arch/limine-bootsmith-hook), [build and publication
 logic](../crates/limine-bootsmith-system/src/arch.rs), [optional discovery](../crates/limine-bootsmith-system/src/application/boot_options.rs) and
 [CLI integration tests](../crates/limine-bootsmith/tests/cli.rs) for the current behavior.

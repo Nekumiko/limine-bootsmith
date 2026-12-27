@@ -8,6 +8,7 @@ use super::*;
 const MAX_MENU_PATH: usize = 1023;
 const MAX_TIMEOUT_MS: u64 = 9_999_000;
 
+/// Slash-separated titles with backslash escaping and optional duplicate indices.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct MenuPath(Vec<PathComponent>);
 
@@ -78,10 +79,13 @@ impl fmt::Display for MenuPath {
     }
 }
 
+/// A one-based row number or a path through menu titles.
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum DefaultEntrySelector {
+    /// Count from one in the displayed menu.
     VisibleRow(NonZeroUsize),
+    /// Traverse entries by escaped title.
     Path(MenuPath),
 }
 
@@ -115,36 +119,52 @@ impl fmt::Display for DefaultEntrySelector {
     }
 }
 
+/// Resolution of the configured default for this target.
 #[derive(Debug, Clone)]
 #[non_exhaustive]
 pub enum DefaultEntry<'a> {
+    /// No explicit default is configured.
     Absent,
+    /// The selector identified an entry in this view.
     Resolved {
+        /// Configured row or path with its source.
         selector: Resolved<DefaultEntrySelector>,
+        /// Selected entry in this view.
         entry: EntryRef<'a>,
     },
+    /// The written selector could not be resolved.
     Unresolved {
         /// The untruncated effective option text. See `origin` for the written line.
         value: &'a str,
+        /// Authored location of the unresolved selector.
         origin: Origin,
+        /// Reported problem in the expanded view.
         diagnostic: Option<SemanticError>,
     },
 }
 
+/// How a menu edit handles the selected entry.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 #[non_exhaustive]
 pub enum DefaultPolicy {
+    /// Keep the selected entry across structural changes.
     #[default]
     Preserve,
+    /// Allow an existing selector to identify a different entry.
     AllowChange,
+    /// Set a specific selector in the resulting menu.
     Select(DefaultEntrySelector),
+    /// Remove the explicit value.
     Clear,
 }
 
+/// Countdown before automatic boot.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum Timeout {
+    /// Wait indefinitely for user input.
     Disabled,
+    /// Start the selected entry after this duration.
     Delay(Duration),
 }
 
@@ -216,6 +236,7 @@ impl fmt::Display for Timeout {
 }
 
 impl SemanticConfig {
+    /// Read the effective countdown setting.
     pub fn timeout(&self) -> Result<Option<Resolved<Timeout>>, SemanticError> {
         resolve_text(self.global(&["timeout"])).map(|timeout| {
             timeout.map(|resolved| Resolved {
@@ -225,6 +246,7 @@ impl SemanticConfig {
         })
     }
 
+    /// Iterate displayed rows in order, accounting for collapsed directories.
     pub fn visible_rows(&self) -> impl Iterator<Item = Result<EntryRef<'_>, SemanticError>> {
         let mut index = 0;
         std::iter::from_fn(move || {
@@ -250,6 +272,7 @@ impl SemanticConfig {
         })
     }
 
+    /// Resolve a selector and exclude directories.
     pub fn select_entry(
         &self,
         selector: &DefaultEntrySelector,
@@ -259,6 +282,7 @@ impl SemanticConfig {
             .filter(|entry| !entry.is_directory()))
     }
 
+    /// Resolve a selector including directory entries.
     pub fn lookup_entry(
         &self,
         selector: &DefaultEntrySelector,
@@ -330,6 +354,7 @@ impl SemanticConfig {
         Ok(Some(DefaultEntrySelector::Path(path)))
     }
 
+    /// Resolve an explicit boot entry. A selector pointing to a directory is unresolved.
     pub fn default_entry(&self) -> DefaultEntry<'_> {
         self.resolve_default(false)
     }
@@ -422,6 +447,7 @@ impl SemanticConfig {
         }
     }
 
+    /// Construct an escaped path for an entry in this view.
     pub fn path_for(&self, entry: EntryRef<'_>) -> Result<DefaultEntrySelector, SemanticEditError> {
         if !std::ptr::eq(self, entry.view) {
             return Err(SemanticEditError::StaleRevision);
@@ -454,6 +480,7 @@ impl SemanticConfig {
     }
 }
 
+/// A module path paired with its optional argument.
 #[derive(Debug, Clone, Copy)]
 pub struct ModuleRef<'a> {
     path: FileOccurrence<'a>,
@@ -461,18 +488,22 @@ pub struct ModuleRef<'a> {
 }
 
 impl<'a> ModuleRef<'a> {
+    /// File occurrence paired with this module argument.
     pub fn path(self) -> FileOccurrence<'a> {
         self.path
     }
+    /// Option carrying the module's arguments if present.
     pub fn argument_occurrence(self) -> Option<OptionOccurrence<'a>> {
         self.argument
     }
+    /// Read the associated argument text.
     pub fn argument(self) -> Result<Option<Resolved<&'a str>>, SemanticError> {
         resolve_text(self.argument)
     }
 }
 
 impl<'a> EntryRef<'a> {
+    /// Iterate modules and their paired arguments in load order.
     pub fn modules(self) -> impl Iterator<Item = ModuleRef<'a>> {
         let kind = self.kind();
         let mut options = self.options().peekable();

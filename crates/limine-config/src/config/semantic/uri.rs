@@ -5,14 +5,17 @@ use std::str::FromStr;
 
 use thiserror::Error;
 
+/// A 64-byte BLAKE2b digest represented by 128 hexadecimal digits.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct Blake2bDigest([u8; 64]);
 
 impl Blake2bDigest {
+    /// Wrap an already computed digest.
     pub const fn from_bytes(bytes: [u8; 64]) -> Self {
         Self(bytes)
     }
 
+    /// Borrow the raw digest bytes.
     pub const fn as_bytes(&self) -> &[u8; 64] {
         &self.0
     }
@@ -44,6 +47,7 @@ impl fmt::Display for Blake2bDigest {
 pub struct BootFilePath(String);
 
 impl BootFilePath {
+    /// Returns the field's spelling without allocating.
     pub fn as_str(&self) -> &str {
         &self.0
     }
@@ -71,18 +75,22 @@ fn validate_path(path: &str) -> Result<(), UriError> {
     Ok(())
 }
 
+/// Argument between the parentheses of a `boot()` resource.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct BootArgument(String);
 
 impl BootArgument {
+    /// Returns the field's spelling without allocating.
     pub fn as_str(&self) -> &str {
         &self.0
     }
 
+    /// Interpret the argument as a disk partition if present.
     pub fn disk_partition(&self) -> Result<Option<u16>, UriError> {
         disk_partition(&self.0)
     }
 
+    /// Interpret the argument as a PXE server address if present.
     pub fn pxe_server(&self) -> Result<Option<Ipv4Addr>, UriError> {
         pxe_server(&self.0)
     }
@@ -126,6 +134,7 @@ fn validate_argument(text: &str) -> Result<(), UriError> {
     Ok(())
 }
 
+/// Limine drive and partition coordinates.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct DrivePartition {
     drive: u16,
@@ -133,6 +142,7 @@ pub struct DrivePartition {
 }
 
 impl DrivePartition {
+    /// Validate a drive in 1..=256 and a partition in 0..=256.
     pub fn new(drive: u16, partition: u16) -> Result<Self, UriError> {
         if !(1..=256).contains(&drive) || partition > 256 {
             return Err(UriError::Argument);
@@ -140,9 +150,11 @@ impl DrivePartition {
         Ok(Self { drive, partition })
     }
 
+    /// One-based drive number.
     pub fn drive(self) -> u16 {
         self.drive
     }
+    /// Partition number, with zero denoting the whole drive.
     pub fn partition(self) -> u16 {
         self.partition
     }
@@ -178,6 +190,7 @@ fn number(text: &str, min: u16) -> Result<u16, UriError> {
         .ok_or(UriError::Argument)
 }
 
+/// Identifier used by a GUID resource.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct Guid([u8; 16]);
 
@@ -218,36 +231,54 @@ impl fmt::Display for Guid {
     }
 }
 
+/// How the loader should decode the file.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 #[non_exhaustive]
 pub enum Compression {
+    /// Read uncompressed bytes.
     None,
+    /// Decode gzip data.
     Gzip,
 }
 
+/// Owned device or server designation in a file URI.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 #[non_exhaustive]
 pub enum Resource {
+    /// Resolve relative to the boot device.
     Boot(BootArgument),
+    /// Hard disk by drive and partition.
     Hdd(DrivePartition),
+    /// Optical disk by drive and partition.
     Odd(DrivePartition),
+    /// Identifier used by a GUID resource.
     Guid(Guid),
+    /// File system by label.
     FsLabel(String),
+    /// Network file with an optional server address.
     Tftp(Option<Ipv4Addr>),
 }
 
+/// Borrowed source of a Limine file.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 #[non_exhaustive]
 pub enum ResourceRef<'a> {
+    /// Resolve relative to the boot device.
     Boot(&'a str),
+    /// Hard disk by drive and partition.
     Hdd(DrivePartition),
+    /// Optical disk by drive and partition.
     Odd(DrivePartition),
+    /// Identifier used by a GUID resource.
     Guid(Guid),
+    /// File system by label.
     FsLabel(&'a str),
+    /// Network file with an optional server address.
     Tftp(Option<Ipv4Addr>),
 }
 
 impl ResourceRef<'_> {
+    /// Copy borrowed components into an independent value.
     pub fn to_owned(self) -> Resource {
         match self {
             Self::Boot(arg) => Resource::Boot(BootArgument(arg.into())),
@@ -259,6 +290,7 @@ impl ResourceRef<'_> {
         }
     }
 
+    /// Interpret the partition of a boot resource when available.
     pub fn boot_partition(self) -> Result<Option<u16>, UriError> {
         match self {
             Self::Boot(argument) => disk_partition(argument),
@@ -268,6 +300,7 @@ impl ResourceRef<'_> {
 }
 
 impl Resource {
+    /// Borrow the components without allocating.
     pub fn as_ref(&self) -> ResourceRef<'_> {
         match self {
             Self::Boot(arg) => ResourceRef::Boot(arg.as_str()),
@@ -313,6 +346,7 @@ impl FromStr for Resource {
     }
 }
 
+/// Owned Limine locator with optional compression and checksum.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct FileUri {
     resource: Resource,
@@ -322,6 +356,7 @@ pub struct FileUri {
 }
 
 impl FileUri {
+    /// Assemble a locator and validate the encoded URI.
     pub fn new(
         resource: Resource,
         path: BootFilePath,
@@ -346,22 +381,28 @@ impl FileUri {
         Ok(value)
     }
 
+    /// Device or server supplying the file.
     pub fn resource(&self) -> &Resource {
         &self.resource
     }
+    /// File path component.
     pub fn path(&self) -> &BootFilePath {
         &self.path
     }
+    /// Requested decoding for this file.
     pub fn compression(&self) -> Compression {
         self.compression
     }
+    /// Expected checksum when a suffix is present.
     pub fn digest(&self) -> Option<Blake2bDigest> {
         self.digest
     }
+    /// Replace or remove the suffix and revalidate the locator.
     pub fn with_digest(self, digest: Option<Blake2bDigest>) -> Result<Self, UriError> {
         Self::new(self.resource, self.path, self.compression, digest)
     }
 
+    /// Borrow the components without allocating.
     pub fn as_ref(&self) -> FileUriRef<'_> {
         FileUriRef {
             locator: ChecksumTarget {
@@ -391,6 +432,7 @@ impl fmt::Display for FileUri {
     }
 }
 
+/// Locator used to obtain bytes independently of a checksum suffix.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct ChecksumTarget<'a> {
     resource: ResourceRef<'a>,
@@ -399,17 +441,21 @@ pub struct ChecksumTarget<'a> {
 }
 
 impl<'a> ChecksumTarget<'a> {
+    /// Device or server supplying the file.
     pub fn resource(self) -> ResourceRef<'a> {
         self.resource
     }
+    /// File path component.
     pub fn path(self) -> &'a str {
         self.path
     }
+    /// Requested decoding for this file.
     pub fn compression(self) -> Compression {
         self.compression
     }
 }
 
+/// Borrowed validated Limine locator.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct FileUriRef<'a> {
     locator: ChecksumTarget<'a>,
@@ -417,22 +463,28 @@ pub struct FileUriRef<'a> {
 }
 
 impl<'a> FileUriRef<'a> {
+    /// Resource, path and compression without the digest suffix.
     pub fn checksum_target(self) -> ChecksumTarget<'a> {
         self.locator
     }
+    /// Device or server supplying the file.
     pub fn resource(self) -> ResourceRef<'a> {
         self.locator.resource()
     }
+    /// File path component.
     pub fn path(self) -> &'a str {
         self.locator.path()
     }
+    /// Requested decoding for this file.
     pub fn compression(self) -> Compression {
         self.locator.compression()
     }
+    /// Expected checksum when a suffix is present.
     pub fn digest(self) -> Option<Blake2bDigest> {
         self.digest
     }
 
+    /// Copy borrowed components into an independent value.
     pub fn to_owned(self) -> Result<FileUri, UriError> {
         FileUri::new(
             self.resource().to_owned(),
@@ -462,21 +514,29 @@ impl fmt::Display for FileUriRef<'_> {
     }
 }
 
+/// A Limine URI component failed validation.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Error)]
 #[non_exhaustive]
 pub enum UriError {
+    /// Expected resource(argument):/file.
     #[error("expected resource(argument):/file")]
     Syntax,
+    /// Unsupported resource selector.
     #[error("unsupported resource selector")]
     Resource,
+    /// Invalid resource argument.
     #[error("invalid resource argument")]
     Argument,
+    /// Expected a nonempty absolute file path.
     #[error("expected a nonempty absolute file path")]
     Path,
+    /// Expected a 128-character hexadecimal BLAKE2b digest.
     #[error("expected a 128-character hexadecimal BLAKE2b digest")]
     Digest,
+    /// The final '#' would change the interpreted file or digest.
     #[error("the final '#' would change the interpreted file or digest")]
     AmbiguousSuffix,
+    /// The URI exceeds Limine's option byte limit.
     #[error("the URI exceeds Limine's option byte limit")]
     TooLong,
 }

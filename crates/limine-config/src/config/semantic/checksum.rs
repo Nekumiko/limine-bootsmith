@@ -2,9 +2,11 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use super::*;
 
+/// Which source text a checksum edit may replace.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 #[non_exhaustive]
 pub enum DigestSource {
+    /// Change only literal checksum text.
     #[default]
     Literal,
     /// Replace the macro reference at this occurrence when it supplies the suffix.
@@ -65,10 +67,12 @@ pub struct DetachedFile {
 }
 
 impl DetachedFile {
+    /// Purpose of the file in the menu.
     pub fn role(&self) -> FileRole {
         self.record.role
     }
 
+    /// Resource, path and compression without the digest suffix.
     pub fn checksum_target(&self) -> ChecksumTarget<'_> {
         self.record
             .parsed
@@ -79,6 +83,7 @@ impl DetachedFile {
 }
 
 impl FileOccurrence<'_> {
+    /// Retain the locator independently of the borrowed semantic view.
     pub fn detach(self) -> Result<DetachedFile, SemanticError> {
         self.checksum_target()?;
         Ok(DetachedFile {
@@ -89,7 +94,29 @@ impl FileOccurrence<'_> {
 }
 
 /// A revision-bound checksum edit with one required value per effective occurrence.
-/// The caller supplies digests in the order returned by `files`.
+/// The caller supplies digests in the order returned by [Self::files].
+/// The plan does not open files. Revalidate the backing volume and bytes
+/// before publishing a document that refers to them.
+///
+/// Re-parsing identical source creates a new revision. Prepare another
+/// plan if that happens between selection and application.
+///
+/// ```
+/// use limine_config::Document;
+/// use limine_config::semantic::{DigestEdits, DigestSource, ValidationScope};
+///
+/// let text = "/Linux\nprotocol: linux\npath: boot():/linux\n";
+/// let doc = Document::parse(text)?;
+/// let target = "UEFI/x86-64/x86-64".parse()?;
+/// let view = doc.semantic(target)?;
+/// let selection: Vec<_> = view.files().collect();
+/// let scope = ValidationScope::Single(target);
+/// let plan = DigestEdits::prepare(&doc, &scope, &selection, DigestSource::Literal)?;
+/// assert_eq!(plan.files().len(), 1);
+/// plan.check_revision(&doc)?;
+/// assert!(plan.check_revision(&Document::parse(text)?).is_err());
+/// # Ok::<(), Box<dyn std::error::Error>>(())
+/// ```
 #[derive(Debug)]
 pub struct DigestEdits {
     revision: u64,
@@ -97,6 +124,7 @@ pub struct DigestEdits {
 }
 
 impl DigestEdits {
+    /// Bind selected occurrences and affected uses to the current revision.
     pub fn prepare(
         current: &Document,
         scope: &ValidationScope,
@@ -118,6 +146,7 @@ impl DigestEdits {
         })
     }
 
+    /// Required digest inputs in the order expected by `apply`.
     pub fn files(&self) -> impl ExactSizeIterator<Item = FileOccurrence<'_>> {
         self.selection
             .fields
@@ -125,10 +154,12 @@ impl DigestEdits {
             .map(|field| self.selection.file(field))
     }
 
+    /// Reject a snapshot other than the one used to prepare the edit.
     pub fn check_revision(&self, current: &Document) -> Result<(), SemanticEditError> {
         check_revision(current, self.revision)
     }
 
+    /// Apply one digest per planned file in iteration order to the same revision.
     pub fn apply(
         &self,
         current: &Document,

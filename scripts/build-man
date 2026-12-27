@@ -1,0 +1,54 @@
+#!/usr/bin/env python3
+"""Build a standalone man hierarchy under target/man or the supplied directory."""
+from pathlib import Path
+import re
+import subprocess
+import sys
+import tomllib
+
+root = Path(__file__).resolve().parents[1]
+out = Path(sys.argv[1]).absolute() if len(sys.argv) > 1 else root / "target/man"
+version = tomllib.loads((root / "Cargo.toml").read_text())["workspace"]["package"]["version"]
+date = (root / "man/date").read_text().strip()
+
+subprocess.run(["cargo", "run", "--quiet", "--locked", "-p", "limine-bootsmith",
+                "--example", "manuals", "--", out / "man8"], cwd=root, check=True)
+
+# The reference pages share their text with the user guide. Omit site navigation
+# and replace local hyperlinks with their labels for offline reading.
+for topic, section, description, references in [
+    ("settings", 5, "configure Bootsmith builds and boot volumes", "hooks(7) update(8)"),
+    ("manifest", 5, "describe completed boot artifacts for deployment", "deploy(8)"),
+    ("hooks", 7, "manage Limine during pacman transactions", "settings(5) recovery(7) install(8)"),
+    ("recovery", 7, "recover from interrupted installations and failed updates",
+     "hooks(7) maintenance(8) menu(8) rebuild(8)"),
+]:
+    name = f"limine-bootsmith-{topic}"
+    title = "File Formats" if section == 5 else "Miscellaneous Information"
+    body = (root / f"docs/{topic}.md").read_text().split("\n", 1)[1]
+    body = body.split("\n[All guides]")[0].split("\n[Configure builds]")[0]
+    body = re.sub(r"^\|.*$", "", body, flags=re.M)
+    refs = {"installation.md": "install(8)", "storage.md": "storage(8)",
+            "kernels.md": "update(8)", "hooks.md": "hooks(7)",
+            "../packaging/arch/settings.toml.example": "settings(5)"}
+
+    def offline_link(match):
+        label, link = match.groups()
+        page = refs.get(link.split("#")[0])
+        return f"{label} (limine-bootsmith-{page})" if page else label
+
+    body = re.sub(r"\[([^\]]+)\]\(([^)]+)\)", offline_link, body)
+    if topic == "recovery":
+        body = "For a failed pacman bootstrap see limine-bootsmith-hooks(7).\n" + body
+    rendered = subprocess.run(["cmark", "-t", "man"], input=body, text=True,
+                              stdout=subprocess.PIPE, check=True).stdout
+    # groff's terminal devices have no constant-width C font.
+    rendered = rendered.replace(r"\f[C]", r"\fB")
+    path = out / f"man{section}" / f"{name}.{section}"
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with path.open("w") as page:
+        print(f'.TH {name.upper()} {section} "{date}" "Bootsmith {version}" "{title}"', file=page)
+        print(".SH NAME", name.replace("-", r"\-") + r" \- " + description, sep="\n", file=page)
+        print(".SH DESCRIPTION", rendered, ".SH SEE ALSO", sep="\n", file=page)
+        refs = [r"limine\-bootsmith\-" + ref for ref in references.split()]
+        print(", ".join([*refs, r"limine\-bootsmith(8)"]), file=page)

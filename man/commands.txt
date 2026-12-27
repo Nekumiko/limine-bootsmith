@@ -1,0 +1,92 @@
+[config]
+Check a separate file or use a single dash for standard input. Supply a target
+as firmware/CPU/loader, for example UEFI/x86-64/x86-64. Repeat --target on
+edits to check the shared source across environments. Syntax checks alone
+do not establish that the referenced files exist.
+Use menu for a live installation. Standalone edits cannot renew enrollment.
+>config check ./limine.conf --target UEFI/x86-64/x86-64
+>config fmt --check ./limine.conf
+
+[menu]
+Use list to obtain an escaped entry path. Quote the path in the shell.
+Duplicate siblings use suffixes such as #1 and #2 that can change after
+removal. Adding the same entry twice creates two entries.
+Use check --verify to compare local files with the menu and inventory.
+It shows the selected row per target and identifies entries affected by file
+problems. Shared files count once. Missing, unresolved and remote references
+are counted separately. A retained file can still verify after a failed build.
+Show --resolve only resolves paths. A successful check cannot prove bootability.
+Inspect backups with backup list and backup diff ID. Restore replaces the
+active menu. After an interrupted restore, retry by ID because repeating
+--previous can undo a successful restore.
+>menu list
+>menu check --verify
+>menu backup list
+
+[install]
+Automatic installation requires x86-64 UEFI, a mounted GPT EFI System
+Partition and access to firmware variables. Install Limine, efibootmgr and
+a supported initramfs generator first. Prepare signing keys for Secure Boot.
+An ordinary installation puts Bootsmith first in firmware boot order.
+The --force option can replace an existing loader and discard manual entries.
+Keep an independent boot route available when switching providers.
+>install --dry-run
+
+[update]
+Build installed kernels with each selected generator. On an existing menu,
+successful builds can be published even when another build fails. Inspect
+the retained entries and retry the failed kernel with rebuild. A fresh
+menu requires successful builds. A first installation on a clean standard
+ESP can put Bootsmith first in firmware boot order.
+>update --dry-run
+
+[rebuild]
+Supply a kernel package base to restrict the build. Omitting it rebuilds
+all installed kernels. Keep the same settings and deployment overrides
+when retrying after partial publication.
+>rebuild linux-lts --dry-run
+
+[deploy]
+Read one or more completed build manifests. A dash reads one manifest from
+standard input. Bootsmith verifies the supplied artifacts before publication.
+Use update instead when the kernel images still need to be built.
+>deploy ./entries.toml --dry-run
+
+[refresh]
+Recompute checksums and renew enrollment without invoking a generator.
+Changed external files can be accepted. Rebuild a changed managed payload
+or redeploy its original manifest.
+>refresh --dry-run
+
+[checksums]
+Select a menu path, managed ID or all applicable occurrences. A shared
+definition can affect several references. Check the target scope before
+changing macro-derived values. Enrollment can prevent clearing a digest.
+>checksums refresh --all --dry-run
+
+[maintenance]
+Recover finishes a pending file switch. Use recover --restore-previous
+only when the prior pair is usable. To restore a published backup after a
+completed switch, use menu backup instead. Pruning requires proof that
+managed files have no remaining consumers.
+>maintenance recover --help
+
+[storage]
+Read the inventory and retained menus without modifying the volume.
+A shared file counts once. Rollback-only files still have consumers.
+Unverifiable files are held for inspection. Missing files contribute zero bytes.
+>storage --details
+
+[cleanup]
+Rotate expired backups. Assert --complete-inventory only after listing
+every other menu that can reference the artifacts and binding its volumes.
+The --all option also removes unpinned history, the verified repair copy
+and eligible unused builds. Pinned backups and live dependencies remain.
+>cleanup --all --dry-run --details
+
+[reset]
+Build a fresh menu from installed kernels and settings. Manual edits are
+lost. When replacing a changed menu, Bootsmith keeps a repair copy.
+The --prune option removes unpinned history and the verified repair copy
+even when the menu is unchanged. For routine rebuilds use update.
+>reset --dry-run

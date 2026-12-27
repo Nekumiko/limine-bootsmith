@@ -8,25 +8,39 @@ use crate::config::{
     Editor, EntryParent, EntryPosition, EntryTitle, Line, LinePosition, OptionName,
 };
 
+/// One structural or field change to an effective menu.
 #[derive(Debug, Clone)]
 #[non_exhaustive]
 pub enum EntryEdit<'a> {
+    /// Add a new entry at a chosen position.
     Insert {
+        /// Destination relative to existing entries.
         position: EntryPlacement<EntryRef<'a>>,
+        /// Title and boot details of the new entry.
         spec: EntrySpec,
     },
+    /// Modify selected fields of an existing entry.
     Update {
+        /// Entry to modify in the current view.
         entry: EntryRef<'a>,
+        /// Apply only the specified field changes.
         patch: EntryPatch,
     },
+    /// Replace the entry title.
     Rename {
+        /// Entry to modify in the current view.
         entry: EntryRef<'a>,
+        /// Replacement title.
         title: EntryTitle<'a>,
     },
+    /// Relocate the entry and its subtree.
     Move {
+        /// Entry to modify in the current view.
         entry: EntryRef<'a>,
+        /// Destination relative to existing entries.
         position: EntryPlacement<EntryRef<'a>>,
     },
+    /// Delete the selected item.
     Remove(EntryRef<'a>),
 }
 
@@ -35,11 +49,17 @@ pub enum EntryEdit<'a> {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum EntryPlacement<T> {
+    /// Before the first top-level entry.
     FirstRoot,
+    /// After the last top-level entry.
     LastRoot,
+    /// Place before all existing children.
     FirstChild(T),
+    /// Place after all existing children.
     LastChild(T),
+    /// Immediately precede the supplied sibling.
     Before(T),
+    /// Immediately follow the supplied sibling.
     After(T),
 }
 
@@ -75,6 +95,7 @@ pub struct EditBatch<'scope> {
 }
 
 impl<'scope> EditBatch<'scope> {
+    /// Start a transaction on the supplied revision and target scope.
     pub fn new(
         current: &Document,
         scope: &'scope ValidationScope,
@@ -87,18 +108,22 @@ impl<'scope> EditBatch<'scope> {
         })
     }
 
+    /// Current authored snapshot.
     pub fn document(&self) -> &Document {
         self.transaction.document()
     }
 
+    /// Evaluate the current candidate for all targets in scope.
     pub fn views(&self) -> Result<Vec<SemanticConfig>, SemanticEditError> {
         self.transaction.views()
     }
 
+    /// Track an entry through subsequent edits in this batch.
     pub fn anchor(&self, entry: EntryRef<'_>) -> Result<EntryAnchor, SemanticEditError> {
         Ok(self.make_anchor(self.transaction.handle(self.document(), entry)?))
     }
 
+    /// Resolve a tracked entry in a current target view.
     pub fn effective_entry<'view>(
         &self,
         view: &'view SemanticConfig,
@@ -109,10 +134,12 @@ impl<'scope> EditBatch<'scope> {
         self.transaction.entry_in(view, self.line(anchor)?)
     }
 
+    /// Verify that the anchor identifies an authored entry.
     pub fn check_authored(&self, anchor: EntryAnchor) -> Result<(), SemanticEditError> {
         self.authored_entry(anchor).map(|_| ())
     }
 
+    /// Find the physical entry represented by the anchor.
     pub fn authored_entry(
         &self,
         anchor: EntryAnchor,
@@ -120,6 +147,7 @@ impl<'scope> EditBatch<'scope> {
         self.transaction.entry(self.line(anchor)?)
     }
 
+    /// Enumerate directly nested authored entries.
     pub fn authored_children(
         &self,
         anchor: EntryAnchor,
@@ -136,6 +164,7 @@ impl<'scope> EditBatch<'scope> {
             .collect()
     }
 
+    /// Add an entry and return its batch-local anchor.
     pub fn insert(
         &mut self,
         position: EntryPlacement<EntryAnchor>,
@@ -147,6 +176,7 @@ impl<'scope> EditBatch<'scope> {
         Ok(self.make_anchor(line))
     }
 
+    /// Move a tracked subtree to the requested position.
     pub fn move_to(
         &mut self,
         anchor: EntryAnchor,
@@ -157,6 +187,7 @@ impl<'scope> EditBatch<'scope> {
         self.mutate(|transaction| transaction.move_to(line, position))
     }
 
+    /// Replace a tracked entry's title.
     pub fn rename(
         &mut self,
         anchor: EntryAnchor,
@@ -166,11 +197,13 @@ impl<'scope> EditBatch<'scope> {
         self.mutate(|transaction| transaction.rename(line, title))
     }
 
+    /// Remove a tracked subtree.
     pub fn remove(&mut self, anchor: EntryAnchor) -> Result<(), SemanticEditError> {
         let line = self.line(anchor)?;
         self.mutate(|transaction| transaction.remove(line))
     }
 
+    /// Set the tracked entry's title and boot specification.
     pub fn set_spec(
         &mut self,
         anchor: EntryAnchor,
@@ -180,6 +213,7 @@ impl<'scope> EditBatch<'scope> {
         self.mutate(|transaction| transaction.set_spec(line, spec))
     }
 
+    /// Apply only the specified field changes.
     pub fn patch(
         &mut self,
         anchor: EntryAnchor,
@@ -220,6 +254,7 @@ impl<'scope> EditBatch<'scope> {
         })
     }
 
+    /// Append a visible comment option.
     pub fn add_comment(
         &mut self,
         anchor: EntryAnchor,
@@ -229,6 +264,7 @@ impl<'scope> EditBatch<'scope> {
         self.mutate(|transaction| transaction.add_comment(line, value))
     }
 
+    /// Restrict a tracked entry to the specified target environments.
     pub fn set_applicability(
         &mut self,
         anchor: EntryAnchor,
@@ -252,6 +288,7 @@ impl<'scope> EditBatch<'scope> {
         Ok(changed.into_iter().map(|id| self.make_anchor(id)).collect())
     }
 
+    /// Validate the candidate and reconcile defaults under the requested policy.
     pub fn finish(self, default: &DefaultPolicy) -> Result<MenuEditResult, SemanticEditError> {
         if self.failed {
             return Err(conflict(
@@ -321,23 +358,33 @@ impl<'scope> EditBatch<'scope> {
     }
 }
 
+/// One change to a module and its associated argument.
 #[derive(Debug, Clone, Copy)]
 #[non_exhaustive]
 pub enum ModuleEdit<'a> {
+    /// Delete the selected item.
     Remove(ModuleRef<'a>),
+    /// Move a module ahead of another.
     MoveBefore {
+        /// Module to relocate.
         module: ModuleRef<'a>,
+        /// Module that should immediately follow the moved module.
         before: ModuleRef<'a>,
     },
+    /// Place this module last.
     MoveToEnd(ModuleRef<'a>),
 }
 
+/// Validated snapshot and effects on implicit boot selection.
 #[derive(Debug)]
 pub struct MenuEditResult {
+    /// Current authored snapshot.
     pub document: Document,
+    /// Environments where the implicit selection changed.
     pub implicit_default_changed: Vec<BootTarget>,
 }
 
+/// Apply a single menu edit and check the resulting default.
 pub fn edit_entry(
     current: &Document,
     scope: &ValidationScope,
@@ -372,6 +419,7 @@ pub fn edit_entry(
     batch.finish(default)
 }
 
+/// Change the configured default across the validation scope.
 pub fn set_default(
     current: &Document,
     scope: &ValidationScope,
@@ -380,6 +428,7 @@ pub fn set_default(
     EditBatch::new(current, scope)?.finish(default)
 }
 
+/// Change the countdown across the validation scope.
 pub fn set_timeout(
     current: &Document,
     scope: &ValidationScope,
@@ -1657,6 +1706,7 @@ fn same_file(a: &str, b: &str) -> bool {
     }
 }
 
+/// Reorder or remove modules together with their arguments.
 pub fn edit_modules(
     current: &Document,
     scope: &ValidationScope,

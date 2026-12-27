@@ -1,0 +1,8 @@
+#!/bin/sh
+set -eu
+
+pages=${1:-"$(dirname "$0")/../target/man"}
+base=${DESTDIR:-}${PREFIX:-/usr/local}/share/man
+for section in 5 7 8; do
+    install -Dm644 -t "$base/man$section" "$pages/man$section"/limine-bootsmith*."$section"
+done

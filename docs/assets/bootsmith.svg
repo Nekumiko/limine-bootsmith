@@ -1,0 +1,6 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 96 96" role="img" aria-labelledby="title">
+  <title id="title">Limine Bootsmith — Steep cut</title>
+  <rect x="2" y="2" width="92" height="92" rx="22" fill="#152839"/>
+  <path fill="#64d8cd" d="M8 44H38.31L44.083 34H86V48H76C66 48 62 54 62 60V64L70 72H78V80H26V72H34L42 64V60Q18 60 8 44Z"/>
+  <path fill="#fff" d="M16 16H27V30H41V33.34L36.577 41H16Z"/>
+</svg>

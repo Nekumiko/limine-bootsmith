@@ -16,6 +16,7 @@ pub(super) struct Cli {
     /// Emit one versioned JSON result.
     #[arg(long, global = true)]
     pub json: bool,
+    /// Choose when to color output.
     #[arg(long, global = true, value_enum, default_value_t)]
     pub color: Color,
     #[command(subcommand)]
@@ -80,7 +81,9 @@ pub(super) enum Operation {
     },
     /// Rebuild one kernel or all installed kernels and publish their entries.
     Rebuild {
+        /// Kernel package base, for example linux-lts.
         pkgbase: Option<limine_bootsmith_system::arch::Pkgbase>,
+        /// Preview changes without writing.
         #[arg(long)]
         dry_run: bool,
     },
@@ -200,12 +203,14 @@ pub(super) struct AddBoot {
 #[derive(Args)]
 #[group(id = "add_args")]
 pub(super) struct Add {
+    /// Menu entry title.
     pub title: String,
     #[command(flatten)]
     pub boot: AddBoot,
     /// Append this initrd in argument order.
     #[arg(long, conflicts_with = "efi")]
     pub initrd: Vec<AssetSource>,
+    /// Set the kernel or loader command line.
     #[arg(long)]
     pub cmdline: Option<CommandLine>,
     /// Add under this menu directory.
@@ -218,6 +223,7 @@ pub(super) struct Add {
 #[derive(Args)]
 #[group(id = "edit_fields", required = true, multiple = true)]
 pub(super) struct EditFields {
+    /// Menu entry title.
     #[arg(long)]
     pub title: Option<String>,
     /// Replace the boot file while keeping the protocol.
@@ -232,10 +238,13 @@ pub(super) struct EditFields {
     /// Replace the full initrd list in argument order.
     #[arg(long, conflicts_with = "clear_initrds")]
     pub initrd: Vec<AssetSource>,
+    /// Remove all initial RAM disks.
     #[arg(long)]
     pub clear_initrds: bool,
+    /// Set the kernel or loader command line.
     #[arg(long, conflicts_with = "clear_cmdline")]
     pub cmdline: Option<CommandLine>,
+    /// Remove the command line.
     #[arg(long)]
     pub clear_cmdline: bool,
 }
@@ -254,7 +263,9 @@ pub(super) struct Edit {
 #[derive(Args)]
 #[group(id = "checksum_selection", required = true, multiple = false)]
 pub(super) struct ChecksumSelection {
+    /// Select an entry using the escaped path from list.
     pub entry: Option<DefaultEntrySelector>,
+    /// Select a managed entry by OWNER/ENTRY.
     #[arg(long, value_name = "OWNER/ENTRY")]
     pub id: Option<ManagedId>,
     /// Select all applicable artifact references across the configured targets.
@@ -269,6 +280,7 @@ pub(super) struct ChecksumOptions {
     /// Limit changes to one boot file role.
     #[arg(long, value_enum)]
     pub role: Option<Role>,
+    /// Preview changes without writing.
     #[arg(long)]
     pub dry_run: bool,
 }
@@ -276,9 +288,12 @@ pub(super) struct ChecksumOptions {
 #[derive(Args)]
 #[group(id = "refresh_selection", multiple = false)]
 pub(super) struct RefreshSelection {
+    /// Select an entry using the escaped path from list.
     pub entry: Option<DefaultEntrySelector>,
+    /// Select a managed entry by OWNER/ENTRY.
     #[arg(long, value_name = "OWNER/ENTRY")]
     pub id: Option<ManagedId>,
+    /// Select all applicable artifact references.
     #[arg(long)]
     pub all: bool,
 }
@@ -287,10 +302,13 @@ pub(super) struct RefreshSelection {
 pub(super) struct Refresh {
     #[command(flatten)]
     pub selection: RefreshSelection,
+    /// Limit changes to one boot file role.
     #[arg(long, value_enum)]
     pub role: Option<Role>,
+    /// Preview changes without writing.
     #[arg(long)]
     pub dry_run: bool,
+    /// Choose how to edit macro-derived references.
     #[arg(long, value_enum, default_value = "use-site")]
     pub source: Source,
 }
@@ -332,12 +350,16 @@ pub(super) enum Role {
 #[derive(Args)]
 #[group(required = true, multiple = false)]
 pub(super) struct Position {
+    /// Place immediately before this entry.
     #[arg(long)]
     pub before: Option<DefaultEntrySelector>,
+    /// Place immediately after this entry.
     #[arg(long)]
     pub after: Option<DefaultEntrySelector>,
+    /// Move into this directory.
     #[arg(long)]
     pub into: Option<DefaultEntrySelector>,
+    /// Move to the top level.
     #[arg(long)]
     pub to_root: bool,
 }
@@ -384,6 +406,7 @@ pub(super) enum Menu {
     },
     /// Format the deployed menu without upgrading the loader.
     Fmt {
+        /// Report whether formatting differs without writing.
         #[arg(long)]
         check: bool,
     },
@@ -401,19 +424,25 @@ pub(super) enum Menu {
     },
     /// Select the default entry or clear the explicit selector.
     Default {
+        /// Select an entry using the escaped path from list.
         #[arg(required_unless_present = "clear", conflicts_with = "clear")]
         entry: Option<DefaultEntrySelector>,
+        /// Remove the explicit setting.
         #[arg(long)]
         clear: bool,
+        /// Preview changes without writing.
         #[arg(long)]
         dry_run: bool,
     },
     /// Set the menu timeout in seconds, set 'no', or clear the timeout.
     Timeout {
+        /// Delay in seconds, or no to disable automatic boot.
         #[arg(required_unless_present = "clear", conflicts_with = "clear")]
         seconds: Option<Timeout>,
+        /// Remove the explicit setting.
         #[arg(long)]
         clear: bool,
+        /// Preview changes without writing.
         #[arg(long)]
         dry_run: bool,
     },
@@ -421,6 +450,7 @@ pub(super) enum Menu {
     Module {
         #[command(flatten)]
         selection: Selection,
+        /// One-based module index.
         #[arg(long)]
         index: usize,
         #[command(flatten)]
@@ -433,10 +463,13 @@ pub(super) enum Menu {
 #[derive(Args)]
 #[group(required = true, multiple = false)]
 pub(super) struct ModuleAction {
+    /// Move before this one-based module index.
     #[arg(long)]
     pub before: Option<usize>,
+    /// Move the module to the end.
     #[arg(long)]
     pub to_end: bool,
+    /// Remove the selected module.
     #[arg(long)]
     pub remove: bool,
 }
@@ -445,11 +478,13 @@ pub(super) struct ModuleAction {
 pub(super) enum Maintenance {
     /// Finish an interrupted enrolled switch or restore the previous pair.
     Recover {
+        /// Restore the prior loader and menu pair.
         #[arg(long)]
         restore_previous: bool,
     },
     /// Evaluate retention and delete proven-unused managed assets.
     Prune {
+        /// Preview changes without writing.
         #[arg(long)]
         dry_run: bool,
     },
@@ -498,13 +533,21 @@ pub(super) enum Backup {
     /// Show retained generations in publication order.
     List,
     /// Print the saved config.
-    Show { id: String },
+    Show {
+        /// Full backup ID from menu backup list.
+        id: String,
+    },
     /// Compare the active config with a saved one.
-    Diff { id: String },
+    Diff {
+        /// Full backup ID from menu backup list.
+        id: String,
+    },
     /// Publish a saved config without rebuilding kernels.
     Restore {
+        /// Full backup ID from menu backup list.
         #[arg(required_unless_present = "previous", conflicts_with = "previous")]
         id: Option<String>,
+        /// Select the newest verified backup with different contents.
         #[arg(long)]
         previous: bool,
     },
@@ -513,6 +556,7 @@ pub(super) enum Backup {
 pub(super) struct FileTarget {
     /// Document path or - for stdin.
     document: PathBuf,
+    /// Evaluate for FIRMWARE/CPU/LOADER.
     #[arg(long)]
     target: BootTarget,
 }
@@ -528,15 +572,19 @@ pub(super) struct EditFile {
 pub(super) enum Config {
     /// Validate a file or stdin.
     Check {
+        /// Input path or a dash for standard input.
         file: PathBuf,
         #[command(flatten)]
         options: Check,
     },
     /// Format a standalone file. Stdin requires --stdout or --check.
     Fmt {
+        /// Input path or a dash for standard input.
         file: PathBuf,
+        /// Report whether formatting differs without writing.
         #[arg(long, conflicts_with = "stdout")]
         check: bool,
+        /// Print the formatted file instead of replacing it.
         #[arg(long)]
         stdout: bool,
     },
@@ -1096,7 +1144,7 @@ fn add_binding(cmd: clap::Command) -> clap::Command {
     }
 }
 
-fn scoped_command() -> clap::Command {
+pub(super) fn scoped_command() -> clap::Command {
     Cli::command().mut_subcommands(|cmd| {
         if cmd.get_name() == "config" {
             return cmd;

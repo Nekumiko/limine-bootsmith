@@ -1,0 +1,76 @@
+#!/usr/bin/env python3
+"""Check repository documentation without running deployment commands."""
+import json
+import os
+from pathlib import Path
+import re
+import subprocess
+from tempfile import TemporaryDirectory
+import tomllib
+import xml.etree.ElementTree as ET
+
+os.chdir(Path(__file__).resolve().parents[1])
+
+
+def run(*args, **kwargs):
+    return subprocess.run(args, check=True, text=True, **kwargs)
+
+
+def markdown(path):
+    return ET.fromstring(run("cmark", "-t", "xml", path, capture_output=True).stdout)
+
+
+def anchors(path):
+    for heading in markdown(path).iterfind(".//{*}heading"):
+        text = "".join(heading.itertext()).strip().lower()
+        yield re.sub(r"[^\w -]", "", text).replace(" ", "-")
+
+
+pages = [Path(p) for p in ("README.md", "CONTRIBUTING.md", "man/README.md",
+                           "crates/limine-config/README.md", "packaging/arch/README.md")]
+# Follow the published index so local plans and scratch files stay out of checks.
+for link in markdown(Path("docs/README.md")).iterfind(".//{*}link"):
+    name = link.get("destination").split("#")[0]
+    if name.endswith(".md") and "/" not in name:
+        pages.append(Path("docs") / name)
+pages = sorted(set(pages + [Path("docs/README.md")]))
+for path in pages:
+    document = markdown(path)
+    for link in document.iterfind(".//{*}link"):
+        dest = link.get("destination")
+        if "://" in dest:
+            continue
+        file, _, fragment = dest.partition("#")
+        target = path.parent / file if file else path
+        if not target.exists() or (fragment and fragment not in anchors(target)):
+            raise SystemExit(f"{path}: broken link to {dest}")
+    if path.read_text().count("```") % 2:
+        raise SystemExit(f"{path}: unmatched code fence")
+    for block in document.iterfind(".//{*}code_block"):
+        lang = block.get("info")
+        if lang == "sh":
+            run("sh", "-n", input=block.text)
+        elif lang == "toml":
+            tomllib.loads(block.text)
+        elif lang == "json":
+            json.loads(block.text)
+
+run("cargo", "rustdoc", "--locked", "-p", "limine-config", "--", "-Dwarnings", "-Dmissing-docs")
+run("cargo", "test", "--locked", "-p", "limine-config", "--doc")
+run("cargo", "test", "--locked", "-p", "limine-bootsmith", "--test", "documentation")
+
+with TemporaryDirectory() as tmp:
+    build = Path(tmp) / "manuals"
+    run("./scripts/build-man", build)
+    run("./scripts/install-man", build, env=dict(os.environ, DESTDIR=tmp, PREFIX="/usr"))
+    tree = Path(tmp) / "usr/share/man"
+    manuals = list(tree.glob("man*/*"))
+    if len(manuals) != 5 + len(re.findall(r"^\[\w+\]$", Path("man/commands.txt").read_text(), re.M)):
+        raise SystemExit("Unexpected number of installed manual pages")
+    for page in manuals:
+        run("lexgrog", page, stdout=subprocess.DEVNULL)
+        result = run("groff", "-ww", "-man", "-Tutf8", page, capture_output=True)
+        if result.stderr:
+            raise SystemExit(result.stderr)
+        run("man", "-M", tree, "-w", page.suffix[1:], page.stem, stdout=subprocess.DEVNULL)
+    print(f"Checked {len(pages)} Markdown files and {len(manuals)} installed manuals.")

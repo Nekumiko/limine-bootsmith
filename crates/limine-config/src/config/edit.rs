@@ -17,7 +17,9 @@ use super::{
 /// An entry's immediate container, or the scope for inserting option lines.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum EntryParent {
+    /// The document root, outside all entries.
     Config(Config),
+    /// An entry subtree.
     Entry(Entry),
 }
 
@@ -51,31 +53,43 @@ impl EntryParent {
     }
 }
 
+/// Destination for a new or relocated subtree.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum EntryPosition {
+    /// Place before all existing children.
     FirstChild(EntryParent),
+    /// Place after all existing children.
     LastChild(EntryParent),
+    /// Immediately precede the supplied sibling.
     Before(Entry),
+    /// Immediately follow the supplied sibling.
     After(Entry),
 }
 
+/// Insertion point for one physical line.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum LinePosition {
     /// Before other lines in the preamble or directly after an entry's header.
     FirstIn(EntryParent),
     /// After the scope's body lines, before any child headers or boundary trivia.
     LastIn(EntryParent),
+    /// Immediately precede the supplied sibling.
     Before(Line),
+    /// Immediately follow the supplied sibling.
     After(Line),
 }
 
+/// Terminator used when writing a line.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum LineEnding {
+    /// Unix newline.
     Lf,
+    /// Carriage return followed by a newline.
     CrLf,
 }
 
 impl LineEnding {
+    /// Return the exact newline sequence.
     pub fn as_str(self) -> &'static str {
         match self {
             Self::Lf => "\n",
@@ -84,26 +98,37 @@ impl LineEnding {
     }
 }
 
+/// A source operation could not produce a valid change.
 #[derive(Debug, Clone, PartialEq, Eq, Error)]
 #[non_exhaustive]
 pub enum EditError {
+    /// The target belongs to another configuration snapshot.
     #[error("the target belongs to another configuration snapshot")]
     StaleTarget,
+    /// The target cannot be placed there.
     #[error("the target cannot be placed there")]
     InvalidPlacement,
+    /// Expansion may change which lines belong to the subtree.
     #[error("macro expansion can change the entry boundary at {range:?} ({origin:?})")]
     AmbiguousEntryBoundary {
+        /// Half-open byte range of the affected text.
         range: TextRange,
+        /// Snapshot in which the reported range is measured.
         origin: EntryBoundaryOrigin,
     },
+    /// Entries may be nested at most 64 levels deep.
     #[error("entries may be nested at most 64 levels deep")]
     EntryTooDeep,
+    /// Repair the subtree's invalid header depth before moving or copying it.
     #[error("repair the subtree's invalid header depth before moving or copying it")]
     InvalidSubtreeDepth,
+    /// Expected one entry subtree without surrounding lines.
     #[error("expected one entry subtree without surrounding lines")]
     InvalidSubtree,
+    /// The replacement would violate the named field’s syntax.
     #[error("edit would create an invalid {0}")]
     InvalidText(&'static str),
+    /// The text exceeds the 32-bit syntax tree size limit.
     #[error(transparent)]
     InputTooLarge(#[from] InputTooLarge),
 }
@@ -111,6 +136,7 @@ pub enum EditError {
 /// The text in which an ambiguous boundary's physical line range is measured.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum EntryBoundaryOrigin {
+    /// Range belongs to the current document.
     Document,
     /// The supplied subtree, or the header assembled from an inserted title.
     Fragment,
@@ -222,14 +248,17 @@ impl Editor {
         self.tracked_lines.get(id).copied().flatten()
     }
 
+    /// Root of this snapshot's syntax tree.
     pub fn config(&self) -> &Config {
         self.working.config()
     }
 
+    /// Problems found while parsing this snapshot.
     pub fn diagnostics(&self) -> &[Diagnostic] {
         self.working.diagnostics()
     }
 
+    /// Current source including all successful edits.
     pub fn source(&self) -> &str {
         &self.source
     }
@@ -269,6 +298,7 @@ impl Editor {
         Ok(changed)
     }
 
+    /// Replace the title while retaining depth and expansion state.
     pub fn rename_entry(&mut self, entry: &Entry, title: EntryTitle<'_>) -> Result<(), EditError> {
         self.check(entry.syntax())?;
         let header = entry.header();
@@ -288,6 +318,7 @@ impl Editor {
         )
     }
 
+    /// Add or remove the plus marker in the header.
     pub fn set_expanded(&mut self, entry: &Entry, expanded: bool) -> Result<(), EditError> {
         self.check(entry.syntax())?;
         let header = entry.header();
@@ -369,6 +400,7 @@ impl Editor {
         self.change(range, text)
     }
 
+    /// Delete this entry and its descendants.
     pub fn remove_entry(&mut self, entry: &Entry) -> Result<(), EditError> {
         self.check(entry.syntax())?;
         let range = indices(entry.syntax().text_range());
@@ -376,6 +408,7 @@ impl Editor {
         self.change(range, String::new())
     }
 
+    /// Duplicate a subtree and adjust its depth at the destination.
     pub fn copy_entry(&mut self, entry: &Entry, position: EntryPosition) -> Result<(), EditError> {
         self.check(entry.syntax())?;
         let location = self.entry_location(position)?;
@@ -389,6 +422,7 @@ impl Editor {
         self.insert_existing(location.offset, &text)
     }
 
+    /// Relocate a subtree and adjust its nesting depth.
     pub fn move_entry(&mut self, entry: &Entry, position: EntryPosition) -> Result<(), EditError> {
         self.check(entry.syntax())?;
         let location = self.entry_location(position)?;
@@ -408,6 +442,7 @@ impl Editor {
         self.relocate(range, location.offset, &text)
     }
 
+    /// Replace only the key of this option.
     pub fn rename_option(
         &mut self,
         option: &OptionLine,
@@ -425,12 +460,14 @@ impl Editor {
         self.change(indices(option.key().syntax().text_range()), template.into())
     }
 
+    /// Replace the value with a single-line template.
     pub fn set_option_value(&mut self, option: &OptionLine, value: &str) -> Result<(), EditError> {
         self.check(option.syntax())?;
         Self::check_template(value, "option value")?;
         self.change(indices(option.value().syntax().text_range()), value.into())
     }
 
+    /// Insert a literal key and a possibly templated value.
     pub fn insert_option(
         &mut self,
         position: LinePosition,
@@ -440,6 +477,7 @@ impl Editor {
         self.insert_option_template(position, name.as_str(), value)
     }
 
+    /// Insert an option whose key may contain macro references.
     pub fn insert_option_template(
         &mut self,
         position: LinePosition,
@@ -456,6 +494,7 @@ impl Editor {
         self.insert_new_line(offset, format!("{indent}{key}:{spacing}{value}"))
     }
 
+    /// Rename the definition without rewriting references.
     pub fn rename_macro_definition(
         &mut self,
         definition: &MacroDefinition,
@@ -465,6 +504,7 @@ impl Editor {
         self.change(indices(definition.name_range()), name.as_str().into())
     }
 
+    /// Change the literal replacement text of a definition.
     pub fn set_macro_value(
         &mut self,
         definition: &MacroDefinition,
@@ -475,6 +515,7 @@ impl Editor {
         self.change(indices(definition.value_node().text_range()), value.into())
     }
 
+    /// Define a substitution at the chosen line position.
     pub fn insert_macro_definition(
         &mut self,
         position: LinePosition,
@@ -488,6 +529,7 @@ impl Editor {
         self.insert_new_line(offset, format!("{indent}${{{}}}={value}", name.as_str()))
     }
 
+    /// Retarget this use without changing its definition.
     pub fn rename_macro_reference(
         &mut self,
         reference: &MacroReference,
@@ -531,6 +573,7 @@ impl Editor {
         self.change(field_range, candidate)
     }
 
+    /// Insert a comment line at the chosen position.
     pub fn insert_comment(&mut self, position: LinePosition, text: &str) -> Result<(), EditError> {
         Self::check_template(text, "comment")?;
         let offset = self.line_location(position)?;
@@ -546,6 +589,7 @@ impl Editor {
         self.change(indices(comment.text().syntax().text_range()), text.into())
     }
 
+    /// Insert an empty line.
     pub fn insert_blank_line(&mut self, position: LinePosition) -> Result<(), EditError> {
         self.insert_line(position, "")
     }
@@ -564,6 +608,7 @@ impl Editor {
         self.change(indices(line.content_range()), text.into())
     }
 
+    /// Replace leading horizontal whitespace.
     pub fn set_indentation(&mut self, line: &Line, indentation: &str) -> Result<(), EditError> {
         self.check(line.syntax())?;
         if !parser::trim_horizontal(indentation).is_empty() {
@@ -593,11 +638,13 @@ impl Editor {
         self.change(start..end, ending.map_or("", LineEnding::as_str).into())
     }
 
+    /// Delete one line subject to structural checks.
     pub fn remove_line(&mut self, line: &Line) -> Result<(), EditError> {
         self.check_movable_line(line)?;
         self.change(indices(line.syntax().text_range()), String::new())
     }
 
+    /// Duplicate a line at the specified position.
     pub fn copy_line(&mut self, line: &Line, position: LinePosition) -> Result<(), EditError> {
         self.check_movable_line(line)?;
         let offset = self.line_location(position)?;
@@ -605,6 +652,7 @@ impl Editor {
         self.insert_existing(offset, &text)
     }
 
+    /// Relocate a line within the current document.
     pub fn move_line(&mut self, line: &Line, position: LinePosition) -> Result<(), EditError> {
         self.check_movable_line(line)?;
         let offset = self.line_location(position)?;

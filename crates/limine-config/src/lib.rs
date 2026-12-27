@@ -1,4 +1,4 @@
-//! Lossless parsing and target-aware editing for Limine boot configurations.
+#![doc = include_str!("../README.md")]
 
 mod config;
 

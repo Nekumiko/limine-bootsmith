@@ -13,15 +13,21 @@ pub(super) type Definitions<'a> = HashMap<Cow<'a, str>, Cow<'a, str>>;
 /// The built-in values Limine would supply for the target boot environment.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct MacroContext<'a> {
+    /// Value substituted for `${ARCH}`.
     pub arch: &'a str,
+    /// Value substituted for `${FW_TYPE}`.
     pub fw_type: &'a str,
+    /// Value substituted for `${LOADER_ARCH}`.
     pub loader_arch: &'a str,
+    /// Maximum expanded size before parsing.
     pub max_output_bytes: usize,
 }
 
 impl<'a> MacroContext<'a> {
+    /// Default expansion budget of 16 MiB.
     pub const DEFAULT_MAX_OUTPUT_BYTES: usize = 16 * 1024 * 1024;
 
+    /// Supply built-in values with the default expansion limit.
     pub fn new(arch: &'a str, fw_type: &'a str, loader_arch: &'a str) -> Self {
         Self {
             arch,
@@ -36,6 +42,7 @@ impl<'a> MacroContext<'a> {
         Self::new("x", "x", "x")
     }
 
+    /// Override the output budget for this context.
     pub fn with_max_output_bytes(mut self, max_output_bytes: usize) -> Self {
         self.max_output_bytes = max_output_bytes;
         self
@@ -72,6 +79,7 @@ pub(super) struct ExpansionPiece {
 }
 
 impl ExpandedConfig {
+    /// Root of this snapshot's syntax tree.
     pub fn config(&self) -> &Config {
         self.document.config()
     }
@@ -88,14 +96,22 @@ impl fmt::Display for ExpandedConfig {
     }
 }
 
+/// The source could not be expanded within the configured limits.
 #[derive(Debug, Clone, PartialEq, Eq, Error)]
 pub enum ExpansionError {
+    /// A built-in value contains a line break or NUL.
     #[error("invalid built-in macro value for {0}")]
     InvalidBuiltin(&'static str),
+    /// Expanded text would exceed the byte budget.
     #[error("macro expansion exceeds the {limit}-byte output limit")]
-    OutputLimit { limit: usize },
+    OutputLimit {
+        /// Maximum permitted expanded size in bytes.
+        limit: usize,
+    },
+    /// A source diagnostic prevented expansion.
     #[error("{0}")]
     InvalidSource(Diagnostic),
+    /// The text exceeds the 32-bit syntax tree size limit.
     #[error(transparent)]
     InputTooLarge(#[from] InputTooLarge),
 }

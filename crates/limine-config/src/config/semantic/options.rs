@@ -44,6 +44,7 @@ impl<'a> OptionOccurrence<'a> {
         }
     }
 
+    /// Report how the interpreter treats this occurrence.
     pub fn status(self) -> OptionStatus {
         match self.disposition() {
             OptionDisposition::Effective => OptionStatus::Effective,

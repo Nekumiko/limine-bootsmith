@@ -35,16 +35,44 @@ macro_rules! node {
     };
 }
 
-node!(Config = SyntaxKind::Config);
-node!(Entry = SyntaxKind::Entry);
-node!(EntryHeader = SyntaxKind::Header);
-node!(OptionLine = SyntaxKind::Option);
-node!(MacroDefinition = SyntaxKind::Definition);
-node!(MacroReference = SyntaxKind::Reference);
-node!(Comment = SyntaxKind::Comment);
-node!(BlankLine = SyntaxKind::Blank);
-node!(RecoveryLine = SyntaxKind::Recovery | SyntaxKind::Deferred);
 node!(
+    #[doc = "Root of a lossless configuration tree."]
+    Config = SyntaxKind::Config
+);
+node!(
+    #[doc = "An authored header, body and nested entries."]
+    Entry = SyntaxKind::Entry
+);
+node!(
+    #[doc = "Entry depth, expansion marker and title."]
+    EntryHeader = SyntaxKind::Header
+);
+node!(
+    #[doc = "A key and value including their original separators."]
+    OptionLine = SyntaxKind::Option
+);
+node!(
+    #[doc = "A macro name and literal replacement text."]
+    MacroDefinition = SyntaxKind::Definition
+);
+node!(
+    #[doc = "One use of a named substitution."]
+    MacroReference = SyntaxKind::Reference
+);
+node!(
+    #[doc = "A comment including its marker."]
+    Comment = SyntaxKind::Comment
+);
+node!(
+    #[doc = "A line containing no non-whitespace text."]
+    BlankLine = SyntaxKind::Blank
+);
+node!(
+    #[doc = "Unrecognized or deferred source preserved by the parser."]
+    RecoveryLine = SyntaxKind::Recovery | SyntaxKind::Deferred
+);
+node!(
+    #[doc = "Field containing literal text and optional macro references."]
     Template = SyntaxKind::Title
         | SyntaxKind::Key
         | SyntaxKind::Value
@@ -53,18 +81,22 @@ node!(
 );
 
 impl Config {
+    /// Immediate lines and nested entries in source order.
     pub fn items(&self) -> impl Iterator<Item = Item> + use<> {
         self.syntax().children().filter_map(Item::cast)
     }
 
+    /// Direct child entries in source order.
     pub fn entries(&self) -> impl Iterator<Item = Entry> + use<> {
         support::children(self.syntax())
     }
 
+    /// Option lines in this scope, excluding child entries.
     pub fn options(&self) -> impl Iterator<Item = OptionLine> + use<> {
         support::children(self.syntax())
     }
 
+    /// Direct options with this literal key, ignoring ASCII case.
     pub fn options_named<'a>(&self, name: &'a str) -> impl Iterator<Item = OptionLine> + use<'a> {
         self.options().filter(move |option| option.has_name(name))
     }
@@ -83,26 +115,32 @@ impl Config {
 }
 
 impl Entry {
+    /// The line that opens this entry.
     pub fn header(&self) -> EntryHeader {
         required(self.syntax())
     }
 
+    /// Enclosing entry, or none at the top level.
     pub fn parent(&self) -> Option<Entry> {
         self.syntax().parent().and_then(Entry::cast)
     }
 
+    /// Immediate lines and nested entries in source order.
     pub fn items(&self) -> impl Iterator<Item = Item> + use<> {
         self.syntax().children().filter_map(Item::cast)
     }
 
+    /// Direct child entries in source order.
     pub fn entries(&self) -> impl Iterator<Item = Entry> + use<> {
         support::children(self.syntax())
     }
 
+    /// Option lines in this scope, excluding child entries.
     pub fn options(&self) -> impl Iterator<Item = OptionLine> + use<> {
         support::children(self.syntax())
     }
 
+    /// Direct options with this literal key, ignoring ASCII case.
     pub fn options_named<'a>(&self, name: &'a str) -> impl Iterator<Item = OptionLine> + use<'a> {
         self.options().filter(move |option| option.has_name(name))
     }
@@ -113,6 +151,7 @@ impl Entry {
         support::children(self.syntax()).filter(Comment::is_annotation)
     }
 
+    /// Whether this entry has child entries.
     pub fn is_directory(&self) -> bool {
         self.entries().next().is_some()
     }
@@ -131,18 +170,22 @@ impl Entry {
 }
 
 impl EntryHeader {
+    /// Title template without the depth and expansion markers.
     pub fn title(&self) -> Template {
         required(self.syntax())
     }
 
+    /// Number of written slashes, including invalid depths.
     pub fn slash_count(&self) -> usize {
         self.slashes().text().len()
     }
 
+    /// Checked depth, if the slash count is in range.
     pub fn depth(&self) -> Option<EntryDepth> {
         EntryDepth::new(self.slash_count())
     }
 
+    /// Whether the header has a plus marker.
     pub fn is_expanded(&self) -> bool {
         self.plus().is_some()
     }
@@ -157,11 +200,13 @@ impl EntryHeader {
 }
 
 impl OptionLine {
+    /// Option name before macro expansion.
     pub fn key(&self) -> Template {
         Template::cast(child_of_kind(self.syntax(), SyntaxKind::Key))
             .expect("option key is a template")
     }
 
+    /// Value as written before substitution.
     pub fn value(&self) -> Template {
         Template::cast(child_of_kind(self.syntax(), SyntaxKind::Value))
             .expect("option value is a template")
@@ -176,10 +221,12 @@ impl OptionLine {
 }
 
 impl MacroDefinition {
+    /// Macro name without delimiters.
     pub fn name(&self) -> String {
         macro_name(self.syntax())
     }
 
+    /// Value as written before substitution.
     pub fn value(&self) -> SyntaxText {
         self.value_node().text()
     }
@@ -194,16 +241,19 @@ impl MacroDefinition {
 }
 
 impl MacroReference {
+    /// Macro name without delimiters.
     pub fn name(&self) -> String {
         macro_name(self.syntax())
     }
 }
 
 impl Template {
+    /// Original text including any unexpanded references.
     pub fn text(&self) -> SyntaxText {
         self.syntax().text()
     }
 
+    /// Walks literal fragments, references and malformed tokens in order.
     pub fn parts(&self) -> impl Iterator<Item = TemplatePart> + use<> {
         self.syntax()
             .children_with_tokens()
@@ -228,15 +278,20 @@ impl Template {
     }
 }
 
+/// One fragment of a field before substitution.
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum TemplatePart {
+    /// Literal text between references.
     Literal(SyntaxToken),
+    /// A macro use in the field.
     Reference(MacroReference),
+    /// Malformed text preserved for recovery.
     Invalid(SyntaxToken),
 }
 
 impl Comment {
+    /// Whether the comment begins with `#@`.
     pub fn is_annotation(&self) -> bool {
         self.text().text().char_at(0.into()) == Some('@')
     }
@@ -248,6 +303,7 @@ impl Comment {
 }
 
 impl RecoveryLine {
+    /// Original text including any unexpanded references.
     pub fn text(&self) -> Template {
         required(self.syntax())
     }
@@ -258,10 +314,13 @@ impl RecoveryLine {
     }
 }
 
+/// Immediate child of a configuration or entry.
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum Item {
+    /// An entry subtree.
     Entry(Entry),
+    /// One physical line.
     Line(Line),
 }
 
@@ -279,17 +338,24 @@ impl Item {
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum Line {
+    /// Entry title and nesting markers.
     Header(EntryHeader),
+    /// A key and its value.
     Option(OptionLine),
+    /// A named substitution.
     MacroDefinition(MacroDefinition),
+    /// A line starting with a comment marker after indentation.
     Comment(Comment),
+    /// Empty or whitespace-only line.
     Blank(BlankLine),
+    /// Unrecognized line or one deferred until expansion.
     Recovery(RecoveryLine),
 }
 
 macro_rules! line_conversions {
     ($($name:ident => $variant:ident),+ $(,)?) => {
         impl Line {
+            /// Wraps a syntax node if it represents a physical line.
             pub fn cast(node: SyntaxNode) -> Option<Self> {
                 match node.kind() {
                     $(kind if $name::can_cast(kind) => $name::cast(node).map(Self::$variant),)+
@@ -297,6 +363,7 @@ macro_rules! line_conversions {
                 }
             }
 
+            /// Borrows the underlying syntax node.
             pub fn syntax(&self) -> &SyntaxNode {
                 match self { $(Self::$variant(line) => line.syntax(),)+ }
             }
@@ -320,14 +387,17 @@ line_conversions! {
 }
 
 impl Line {
+    /// Original text including any unexpanded references.
     pub fn text(&self) -> SyntaxText {
         self.syntax().text()
     }
 
+    /// Terminator token, absent on an unterminated last line.
     pub fn ending(&self) -> Option<SyntaxToken> {
         token(self.syntax(), SyntaxKind::Newline)
     }
 
+    /// Byte range including indentation but excluding the line ending.
     pub fn content_range(&self) -> TextRange {
         let range = self.syntax().text_range();
         let end = self

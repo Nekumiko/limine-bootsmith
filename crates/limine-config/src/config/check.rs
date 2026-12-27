@@ -22,30 +22,45 @@ use super::expand::{ExpansionFailure, ExpansionSource};
 use super::semantic::{BootTarget, Origin, SemanticConfig};
 use super::{Diagnostic, DiagnosticKind, Document, ExpansionError, MacroContext, TextRange, range};
 
+/// Scope of static analysis.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CheckMode<'a> {
+    /// Check source syntax without choosing a boot environment.
     SyntaxOnly,
+    /// Also evaluate the configuration for each supplied target.
     Semantic(&'a [BootTarget]),
 }
 
+/// How a finding affects validation.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Severity {
+    /// A failure of a checked rule.
     Error,
+    /// A potential problem the caller can choose to reject.
     Warning,
 }
 
+/// Additional location explaining a finding.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct RelatedSpan {
+    /// Relationship to the primary location.
     pub label: &'static str,
+    /// Location in the original input, in bytes.
     pub span: TextRange,
 }
 
+/// A reported problem with its primary and related locations.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct Finding {
+    /// Machine-readable identifier for the rule.
     pub code: &'static str,
+    /// Classification for filtering or failing a check.
     pub severity: Severity,
+    /// Explanation suitable for displaying to the author.
     pub message: String,
+    /// Location in the original input, in bytes.
     pub span: Option<TextRange>,
+    /// Other contributing locations such as macro definitions.
     pub related: Vec<RelatedSpan>,
 }
 
@@ -90,20 +105,25 @@ impl Finding {
     }
 }
 
+/// A finding grouped across affected targets.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CheckDiagnostic {
+    /// Shared diagnostic and source locations.
     pub finding: Finding,
+    /// Boot environments covered by this result.
     pub targets: Vec<BootTarget>,
 }
 
+/// Result of checking a single byte buffer.
 #[derive(Debug)]
 pub struct CheckReport<'a> {
     /// The decoded snapshot, available for rendering if the input was valid UTF-8.
     pub source: Option<&'a str>,
+    /// Encoding, syntax and requested semantic findings.
     pub diagnostics: Vec<CheckDiagnostic>,
 }
 
-/// Check one snapshot. Select valid targets with BootTarget::is_supported before
+/// Check one snapshot. Select valid targets with [BootTarget::is_supported] before
 /// calling with semantic scope. Repeated targets are evaluated once.
 pub fn check<'a>(source: &'a [u8], mode: CheckMode<'_>) -> CheckReport<'a> {
     analyze(source, mode, None)

@@ -5,16 +5,22 @@ use super::{
 };
 use std::ops::Range;
 
+/// The formatter could not return a stable, equivalent document.
 #[derive(Debug, thiserror::Error)]
 pub enum FormatError {
+    /// Malformed input prevents formatting at this range.
     #[error("cannot format malformed configuration at {0:?}")]
     Invalid(super::TextRange),
+    /// The expanded menu may change on the specified target.
     #[error("cannot prove that formatting preserves the menu for {0}")]
     Changed(BootTarget),
+    /// Formatting would not be stable.
     #[error("formatting would not be stable")]
     Unstable,
+    /// Expansion failed while evaluating a boot environment.
     #[error(transparent)]
     Expansion(#[from] super::ExpansionError),
+    /// Formatted text exceeded the syntax tree size limit.
     #[error(transparent)]
     Size(#[from] super::InputTooLarge),
 }
