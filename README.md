@@ -1,6 +1,6 @@
 <div align="center">
 
-<h1><img src="docs/assets/bootsmith.svg" width="48" height="48" align="middle" alt="">&nbsp;Limine Bootsmith</h1>
+<h1><img src="docs/assets/bootsmith.svg" width="48" height="48" align="absmiddle" alt="">&nbsp;Limine Bootsmith</h1>
 
 Build initramfs images and keep the [Limine](https://limine-bootloader.org/) boot menu in sync with installed kernels on Arch Linux and CachyOS.
 
