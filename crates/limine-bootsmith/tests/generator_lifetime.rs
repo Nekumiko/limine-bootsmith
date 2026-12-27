@@ -1,11 +1,8 @@
 //! Separate integration process because child subreaping is process-wide.
 use rustix::process::{self, Pid, Signal, WaitOptions};
-use std::{
-    fs,
-    os::unix::fs::PermissionsExt,
-    process::{Command, Stdio},
-    time::Duration,
-};
+mod support;
+
+use std::{fs, os::unix::fs::PermissionsExt, process::Stdio, time::Duration};
 
 #[test]
 fn interrupted_update_does_not_reclaim_an_orphaned_generator() {
@@ -35,7 +32,7 @@ printf initrd > "$destination""#,
         fs::set_permissions(path, fs::Permissions::from_mode(0o755)).unwrap();
     }
     let cli = |action: &str| {
-        let mut command = Command::new(env!("CARGO_BIN_EXE_limine-bootsmith"));
+        let mut command = support::command();
         command
             .arg(action)
             .arg("--settings")

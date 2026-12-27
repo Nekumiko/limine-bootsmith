@@ -1,10 +1,7 @@
 use limine_bootsmith_core::deployment::hash_bytes;
-use std::{
-    fs,
-    os::unix::fs::PermissionsExt,
-    path::PathBuf,
-    process::{Command, Output},
-};
+mod support;
+
+use std::{fs, os::unix::fs::PermissionsExt, path::PathBuf, process::Output};
 const MACHINE: &str = "1234567890abcdef1234567890abcdef";
 const X86: &str = "UEFI/x86-64/x86-64";
 const ARM: &str = "UEFI/aarch64/aarch64";
@@ -55,7 +52,7 @@ impl Trial {
     }
     fn run(&self, args: &[&str]) -> Output {
         let root = self.0.path();
-        let mut cmd = Command::new(env!("CARGO_BIN_EXE_limine-bootsmith"));
+        let mut cmd = support::command();
         cmd.current_dir(root)
             .env("PATH", root)
             .env("LIMINE_BOOTSMITH_OUTPUT_DIR", root.join("out"))

@@ -1,3 +1,5 @@
+mod support;
+
 use std::fs;
 use std::path::Path;
 use std::process::{Command, Output, Stdio};
@@ -29,7 +31,7 @@ fn selected_defaults_match_preview_and_replace_displaced_defaults() {
     fs::set_permissions(&pacman, fs::Permissions::from_mode(0o755)).unwrap();
     fs::write(root.join("vmlinuz"), b"kernel").unwrap();
     let settings = root.join("settings.toml");
-    let base = "[hook]\nmodules = 'modules'\n[entries.alpha]\nkernel = 'vmlinuz'\ntitle = 'Alpha'\n\
+    let base = "[hook]\nmachine = '0123456789abcdef0123456789abcdef'\ngroup = 'Demo Linux'\nmodules = 'modules'\n[entries.alpha]\nkernel = 'vmlinuz'\ntitle = 'Alpha'\n\
                 [entries.beta]\nkernel = 'vmlinuz'\ntitle = 'Beta'\n[limine]\ntimeout = 5\n";
     let update = |args: &[&str]| {
         command(root, "update")
@@ -81,7 +83,7 @@ fn configured_entries_publish_in_order_and_keep_referenced_files_unmanaged() {
     fs::write(root.join("vmlinuz"), b"managed kernel").unwrap();
     fs::write(root.join("initrd"), b"managed initrd").unwrap();
     fs::write(boot.join("early.img"), b"external initrd").unwrap();
-    let base = "[hook]\nmodules = 'modules'\nearly_initrds = ['absent.img']\n[assets]\nrescue = 'vmlinuz'\n";
+    let base = "[hook]\nmachine = '0123456789abcdef0123456789abcdef'\ngroup = 'Demo Linux'\nmodules = 'modules'\nearly_initrds = ['absent.img']\n[assets]\nrescue = 'vmlinuz'\n";
     let zebra = "[entries.zebra]\ntitle = 'Zebra'\nkernel = 'asset:rescue'\ninitrds = ['boot():/early.img', 'initrd']\n";
     let alpha = "[entries.alpha]\ntitle = 'Alpha'\nkernel = 'asset:rescue'\n";
     let path = root.join("settings.toml");
@@ -186,7 +188,7 @@ fn update_reorders_managed_groups_around_an_intact_settings_section() {
     fs::write(
         root.join("settings.toml"),
         concat!(
-            "[hook]\nmodules = 'modules'\n[menu]\ngroup_order = ['Second', 'First']\n",
+            "[hook]\nmachine = '0123456789abcdef0123456789abcdef'\ngroup = 'Demo Linux'\nmodules = 'modules'\n[menu]\ngroup_order = ['Second', 'First']\n",
             "[entries.one]\ntitle = 'One'\nkernel = 'vmlinuz'\n",
             "[entries.two]\ntitle = 'Two'\nkernel = 'vmlinuz'\n",
         ),
@@ -246,9 +248,16 @@ fn update_reorders_managed_groups_around_an_intact_settings_section() {
 fn command(boot: &Path, action: &str) -> Command {
     let path = boot.join("settings.toml");
     if !path.exists() {
-        fs::write(&path, settings(boot)).unwrap();
+        fs::write(
+            &path,
+            format!(
+                "{}\n[hook]\nmachine = '0123456789abcdef0123456789abcdef'\n",
+                settings(boot)
+            ),
+        )
+        .unwrap();
     }
-    let mut command = Command::new(env!("CARGO_BIN_EXE_limine-bootsmith"));
+    let mut command = support::command();
     command.arg(action).arg("--settings").arg(path);
     command
 }
@@ -424,9 +433,8 @@ fn local_output_builds_a_menu_and_artifacts_away_from_the_installed_boot() {
         assert!(misplaced.contains(&hash_bytes(contents).to_string()));
     }
     let microcode = b"local standalone microcode";
-    for filename in ["intel-ucode.img", "amd-ucode.img"] {
-        fs::write(local.join("boot").join(filename), microcode).unwrap();
-    }
+    fs::write(local.join("boot/intel-ucode.img"), microcode).unwrap();
+    fs::write(local.join("boot/amd-ucode.img"), b"other microcode").unwrap();
     let normal = misplaced.find("//linux\n").unwrap();
     let fallback = misplaced.find("//linux (fallback)\n").unwrap();
     misplaced = format!(
@@ -478,14 +486,7 @@ fn local_output_builds_a_menu_and_artifacts_away_from_the_installed_boot() {
     assert!(config.contains("\n${NOTE}:value\n    ${KEY}: literal\n"));
     assert!(config.contains("\n//Windows Boot Manager\nprotocol: efi_boot_entry\n"));
     assert!(!config.contains('\t'));
-    if matches!(
-        limine_bootsmith_system::generators::Microcode::default()
-            .vendor
-            .as_deref(),
-        Some("GenuineIntel" | "AuthenticAMD")
-    ) {
-        assert!(config.contains(&hash_bytes(microcode).to_string()));
-    }
+    assert!(config.contains(&hash_bytes(microcode).to_string()));
     assert!(local.join("kernels").is_dir());
     let menu = success(run(&["menu", "list"]));
     assert!(menu.contains("Default  Trial (implicit)"));
@@ -587,7 +588,7 @@ fn confirmed_local_cleanup_keeps_artifacts_used_by_a_second_menu() {
     fs::write(
         installed.join("settings.toml"),
         format!(
-            "{}\n[retention]\nadditional_configs = ['../trial/boot/alternate.conf']\n",
+            "{}\n[hook]\nmachine = '0123456789abcdef0123456789abcdef'\n[retention]\nadditional_configs = ['../trial/boot/alternate.conf']\n",
             settings(&installed)
         ),
     )
@@ -803,7 +804,7 @@ fn arch_hook_rejects_an_unmounted_esp_before_creating_a_lock_or_staging_builds()
     let store = boot.join("kernels");
     fs::write(&config, "# Stale file beneath the mountpoint\n").unwrap();
     fs::write(boot.join("settings.toml"), format!(
-        "loader = \"BOOTX64.EFI\"\n{}\n[esp]\nfilesystem_uuid = \"1234-ABCD\"\n\n[hook]\ngenerator = \"mkinitcpio\"\nproducer_store = {:?}\n",
+        "loader = \"BOOTX64.EFI\"\n{}\n[esp]\nfilesystem_uuid = \"1234-ABCD\"\n\n[hook]\nmachine = '0123456789abcdef0123456789abcdef'\ngroup = 'Demo Linux'\ngenerator = \"mkinitcpio\"\nproducer_store = {:?}\n",
         settings(boot), store
     )).unwrap();
     for phase in ["rebuild", "capture-removals"] {
@@ -936,6 +937,9 @@ boot = "esp"
 config = "esp/limine.conf"
 targets = ["{TARGET}"]
 
+[hook]
+machine = "0123456789abcdef0123456789abcdef"
+
 [retention]
 keep_previous = 1
 complete_inventory = true
@@ -946,7 +950,7 @@ pinned_backups = ["esp/pinned-pair"]
     )
     .unwrap();
     let run = |settings: &Path| {
-        Command::new(env!("CARGO_BIN_EXE_limine-bootsmith"))
+        support::command()
             .current_dir(temp.path())
             .arg("maintenance")
             .arg("--settings")
@@ -1701,11 +1705,7 @@ printf initramfs > "$destination""#,
 
     // Replay the advertised command from another working directory.
     fs::remove_file(root.join("fail")).unwrap();
-    std::os::unix::fs::symlink(
-        env!("CARGO_BIN_EXE_limine-bootsmith"),
-        root.join("limine-bootsmith"),
-    )
-    .unwrap();
+    std::os::unix::fs::symlink(support::binary(), root.join("limine-bootsmith")).unwrap();
     let retry = value["result"]["failures"]
         .as_array()
         .unwrap()
@@ -1716,6 +1716,7 @@ printf initramfs > "$destination""#,
         .unwrap();
     success(
         Command::new("/bin/sh")
+            .env("BOOTSMITH_CLI_FIXTURE", "1")
             .arg("-c")
             .arg(retry)
             .env("ROOT", root)

@@ -19,7 +19,7 @@ use limine_config::{
 use serde::Deserialize;
 
 use super::{
-    Outcome,
+    Host, Outcome,
     args::{HookPhase, Maintenance, Operation, Request},
     assets::{AssetLocation, AssetSource, BootFiles, NamedAssets, invalid, valid_name},
     entries::Entries,
@@ -33,6 +33,8 @@ pub const OUTPUT_DIR_ENV: &str = "LIMINE_BOOTSMITH_OUTPUT_DIR";
 #[derive(Default, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Settings {
+    #[serde(skip)]
+    pub(super) host: Host,
     #[serde(default)]
     pub boot: PathBuf,
     pub discover_os: Option<bool>,
@@ -309,7 +311,7 @@ impl Settings {
             && self.loader_path().is_none()
             && self.config.as_os_str().is_empty()
         {
-            match firmware::detect() {
+            match self.host.detect() {
                 Ok(found) => {
                     self.complete_binding(|| Ok(found))?;
                     return Ok(self);
@@ -395,7 +397,7 @@ impl Settings {
                 .is_some_and(|(a, b)| a == b)
     }
     fn check_running_menu(&self) -> Outcome<()> {
-        if let Ok(found) = firmware::detect()
+        if let Ok(found) = self.host.detect()
             && (found.boot != self.boot
                 || (found.config != self.config && !self.same_fallback(&found))
                 || self.primary()? != found.target)
@@ -423,10 +425,9 @@ impl Settings {
         Ok(())
     }
 
-    pub fn for_bound_command(settings: Option<Self>, args: &Request) -> Outcome<Self> {
-        let mut settings = settings.unwrap_or_default();
-        settings.check_shared_targets(args)?;
-        settings.apply_overrides(args)?;
+    pub(super) fn for_bound_command(mut self, args: &Request) -> Outcome<Self> {
+        self.check_shared_targets(args)?;
+        self.apply_overrides(args)?;
         let automatic = matches!(
             args.command,
             Operation::Hook { .. }
@@ -458,26 +459,28 @@ impl Settings {
         } else {
             InstallationBinding::Inspect
         };
-        settings.bind_owned_installation(binding)?;
-        if settings.owned_installation
-            && !settings.initial_installation
-            && settings.config.is_file()
+        self.bind_owned_installation(binding)?;
+        if self.owned_installation
+            && !self.initial_installation
+            && self.config.is_file()
             && matches!(args.command, Operation::Update { .. })
         {
-            settings.check_running_menu()?;
+            self.check_running_menu()?;
         }
         if automatic
-            || settings.boot.as_os_str().is_empty()
-            || settings.config.as_os_str().is_empty()
-            || settings.targets.is_empty()
-            || (settings.enrollment.is_some() && settings.loader_path().is_none())
+            || self.boot.as_os_str().is_empty()
+            || self.config.as_os_str().is_empty()
+            || self.targets.is_empty()
+            || (self.enrollment.is_some() && self.loader_path().is_none())
         {
-            let detect = if matches!(args.command, Operation::Update { .. }) {
-                firmware::detect_for_update
-            } else {
-                firmware::detect
-            };
-            settings.complete_binding(detect)?;
+            let host = self.host;
+            self.complete_binding(|| {
+                if matches!(args.command, Operation::Update { .. }) {
+                    host.detect_for_update()
+                } else {
+                    host.detect()
+                }
+            })?;
         }
         if matches!(
             args.command,
@@ -485,26 +488,27 @@ impl Settings {
                 phase: HookPhase::CaptureRemovals
             }
         ) {
-            settings.hook.get_or_insert_with(HookSettings::default);
-            return Ok(settings);
+            self.hook.get_or_insert_with(HookSettings::default);
+            return Ok(self);
         }
         // Config-only publication retains the deployment's enrollment mode.
         if !matches!(
             args.command,
             Operation::Format { .. } | Operation::Backup(_)
         ) {
-            settings.apply_firmware_policy();
+            self.apply_firmware_policy();
         }
-        settings.complete_enrollment()?;
+        self.complete_enrollment()?;
         if automatic {
-            settings.complete_hook(args)
+            self.complete_hook(args)
         } else {
-            Ok(settings)
+            Ok(self)
         }
     }
 
     pub fn for_local_output(self, args: &Request, output: &Path) -> Outcome<Self> {
-        self.bind_local_output(args, output, firmware::detect)
+        let host = self.host;
+        self.bind_local_output(args, output, || host.detect())
     }
 
     fn bind_local_output(
@@ -539,14 +543,17 @@ impl Settings {
         let boot = resolved.join("boot");
         let store = resolved.join("kernels");
         let system_boot = Path::new("/boot");
-        let canonical_system_boot = resolve_prospective_path(system_boot)?;
+        let canonical_system_boot = match self.host {
+            Host::System => Some(resolve_prospective_path(system_boot)?),
+            Host::Offline { .. } => None,
+        };
         let configured_boot = (!self.boot.as_os_str().is_empty())
             .then(|| resolve_prospective_path(&self.boot))
             .transpose()?;
         let detected_boot = detect().ok().map(|detected| detected.boot);
         let installed = [
             Some(system_boot),
-            Some(canonical_system_boot.as_path()),
+            canonical_system_boot.as_deref(),
             configured_boot.as_deref(),
             detected_boot.as_deref(),
         ];
@@ -587,9 +594,7 @@ impl Settings {
         }
 
         self.config = boot.join("limine.conf");
-        self.local_boot_source = configured_boot
-            .or(detected_boot)
-            .or(Some(canonical_system_boot));
+        self.local_boot_source = configured_boot.or(detected_boot).or(canonical_system_boot);
         self.boot = boot;
         self.esp = None;
         self.loader = None;
@@ -653,35 +658,35 @@ impl Settings {
     }
 
     pub(super) fn for_maintenance(
-        settings: Option<Self>,
+        mut self,
+        configured: bool,
         operation: &Operation,
     ) -> Outcome<Option<Self>> {
-        let configured = settings.is_some();
-        let mut settings = settings.unwrap_or_default();
         let recovery = matches!(
             operation,
             Operation::Maintenance(Maintenance::Recover { .. })
         );
-        settings.bind_owned_installation(if recovery {
+        self.bind_owned_installation(if recovery {
             InstallationBinding::Recover
         } else {
             InstallationBinding::Inspect
         })?;
-        if !configured && settings.esp.is_none() {
+        if !configured && self.esp.is_none() {
             return Ok(None);
         }
-        let needs_binding = settings.boot.as_os_str().is_empty()
-            || settings.config.as_os_str().is_empty()
-            || (!recovery && settings.targets.is_empty())
-            || (settings.enrollment.is_some() && settings.loader_path().is_none());
+        let needs_binding = self.boot.as_os_str().is_empty()
+            || self.config.as_os_str().is_empty()
+            || (!recovery && self.targets.is_empty())
+            || (self.enrollment.is_some() && self.loader_path().is_none());
         if needs_binding {
-            settings.complete_binding(firmware::detect)?;
+            let host = self.host;
+            self.complete_binding(|| host.detect())?;
         }
         if !recovery {
-            settings.apply_firmware_policy();
+            self.apply_firmware_policy();
         }
-        settings.complete_enrollment()?;
-        Ok(Some(settings))
+        self.complete_enrollment()?;
+        Ok(Some(self))
     }
 
     fn bind_owned_installation(&mut self, binding: InstallationBinding) -> Outcome<()> {
@@ -744,11 +749,11 @@ impl Settings {
             && self.boot.as_os_str().is_empty()
             && self.loader_path().is_none()
             && self.config.as_os_str().is_empty()
-            && let Ok(detected) = firmware::detect_for_update()
+            && let Ok(detected) = self.host.detect_for_update()
         {
             return self.complete_binding(|| Ok(detected));
         }
-        let volume = match firmware::installation_esp(&boot) {
+        let volume = match self.host.installation_esp(&boot) {
             Err(error) if !explicit && !has_marker && error.kind() == io::ErrorKind::NotFound => {
                 return Ok(());
             }
@@ -792,7 +797,7 @@ impl Settings {
         }
         if (explicit || bootstrap)
             && self.boot.as_os_str().is_empty()
-            && let Ok(running) = firmware::running_partition()
+            && let Ok(running) = self.host.running_partition()
             && identity
                 .partition_uuid
                 .as_ref()
@@ -1084,7 +1089,10 @@ impl Settings {
             }
         }
         if hook.group.is_empty() {
-            hook.group = os_name().unwrap_or_else(|| "Arch Linux".into());
+            hook.group = self
+                .host
+                .os_release("PRETTY_NAME")
+                .unwrap_or_else(|| "Arch Linux".into());
         }
         hook.validate()?;
         self.retention.get_or_insert_with(RetentionPolicy::default);
@@ -1414,12 +1422,12 @@ impl Settings {
             }
         }
         if self.esp.is_some() {
-            for (guid, path, identity) in firmware::mounted_esps().unwrap_or_default() {
+            for (guid, path, identity) in self.host.mounted_esps().unwrap_or_default() {
                 resolver.bind_mounted_esp(guid.parse()?, path, identity);
             }
         }
         if !self.local_output {
-            resolver.read_firmware_options_with(firmware::fingerprints);
+            self.host.bind_firmware_options(&mut resolver);
         }
         if targets
             .iter()
@@ -1455,7 +1463,7 @@ impl Settings {
         let secure_boot = if (self.initial_installation || self.owned_installation)
             && self.boot == Path::new("/boot")
         {
-            match firmware::running_partition() {
+            match self.host.running_partition() {
                 Ok(uuid)
                     if self
                         .esp
@@ -1465,21 +1473,20 @@ impl Settings {
                 {
                     None
                 }
-                _ => firmware::secure_boot(),
+                _ => self.host.secure_boot(),
             }
         } else if let Some(recovery) = &self.recovery {
             recovery.secure_boot
         } else {
             self.esp
                 .as_ref()
-                .and_then(|esp| {
-                    firmware::running_partition().ok().filter(|partition| {
-                        esp.partition_uuid
-                            .as_ref()
-                            .is_some_and(|uuid| uuid.eq_ignore_ascii_case(partition))
-                    })
+                .and_then(|esp| esp.partition_uuid.as_ref())
+                .filter(|uuid| {
+                    self.host
+                        .running_partition()
+                        .is_ok_and(|partition| uuid.eq_ignore_ascii_case(&partition))
                 })
-                .and_then(|_| firmware::secure_boot())
+                .and_then(|_| self.host.secure_boot())
         };
         UkiPolicy {
             signer,
@@ -1556,7 +1563,7 @@ impl Settings {
                 let display = options.group.title().as_str().to_ascii_lowercase();
                 if display.contains("cachyos") {
                     if display.contains("handheld")
-                        || os_release_value("VARIANT_ID").as_deref() == Some("handheld")
+                        || self.host.os_release("VARIANT_ID").as_deref() == Some("handheld")
                     {
                         Some("cachyos-handheld")
                     } else {
@@ -1588,6 +1595,7 @@ impl Settings {
         }
         hook.prepare_build(&mut options, self.recovery.is_some(), path)?;
         if self.recovery.is_some()
+            && matches!(self.host, Host::System)
             && options.command_line.is_none()
             && matches!(options.output, KernelOutput::Linux)
         {
@@ -1666,9 +1674,10 @@ impl Settings {
 
     pub fn save_snapshot_line(&self, machine: MachineId, line: &str) -> io::Result<()> {
         use std::io::Write;
-        if self.boot != Path::new("/boot")
+        if !matches!(self.host, Host::System)
+            || self.boot != Path::new("/boot")
             || !(self.initial_installation || self.owned_installation)
-            || fs::read_to_string("/etc/machine-id")?.trim() != machine.to_string()
+            || self.host.machine_id()?.trim() != machine.to_string()
         {
             return Ok(());
         }
@@ -1718,7 +1727,14 @@ impl Settings {
     pub fn generators(&self, options: &UpdateOptions) -> Vec<Box<dyn crate::arch::BuildRunner>> {
         use crate::generators::{Booster, Dracut, Microcode};
         let hook = self.hook.as_ref().expect("hook defaults");
-        let mut microcode = Microcode::default();
+        let mut microcode = Microcode {
+            vendor: self.host.cpu_vendor(),
+            image: hook.microcode.clone(),
+            ..Microcode::default()
+        };
+        if matches!(self.host, Host::Offline { .. }) {
+            microcode.search.clear();
+        }
         if self.local_output {
             microcode.warn_if_missing = false;
             microcode.search.splice(
@@ -1728,7 +1744,6 @@ impl Settings {
         } else {
             microcode.search.push(self.boot.clone());
         }
-        microcode.image.clone_from(&hook.microcode);
         options
             .generator_names()
             .map(|name| -> Box<dyn crate::arch::BuildRunner> {
@@ -1760,7 +1775,7 @@ impl Settings {
         if operation.prune_all() {
             let defaults = HookSettings::default();
             let hook = self.hook.as_ref().unwrap_or(&defaults);
-            policy.prune_all(hook.producer_store.clone(), hook.machine()?);
+            policy.prune_all(hook.producer_store.clone(), hook.machine(self.host)?);
         } else if matches!(
             operation,
             Operation::Cleanup {
@@ -2052,20 +2067,6 @@ fn require_program(program: &str) -> io::Result<()> {
         )))
     }
 }
-fn os_name() -> Option<String> {
-    os_release_value("PRETTY_NAME")
-}
-
-fn os_release_value(key: &str) -> Option<String> {
-    let release = fs::read_to_string("/etc/os-release").ok()?;
-    let display = release.lines().find_map(|line| {
-        line.split_once('=')
-            .filter(|(candidate, _)| *candidate == key)
-            .map(|(_, value)| value)
-    })?;
-    Some(display.trim_matches(['\"', '\'']).into())
-}
-
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct UkiSettings {
@@ -2122,12 +2123,11 @@ impl HookSettings {
             .filter(|source| !matches!(source, UkiCommandLine::System(false)))
     }
 
-    pub fn machine(&self) -> Outcome<MachineId> {
-        let machine = self
-            .machine
-            .clone()
-            .map_or_else(|| fs::read_to_string("/etc/machine-id"), Ok)?;
-        Ok(machine.trim().parse()?)
+    pub(super) fn machine(&self, host: Host) -> Outcome<MachineId> {
+        match &self.machine {
+            Some(id) => Ok(id.trim().parse()?),
+            None => Ok(host.machine_id()?.trim().parse()?),
+        }
     }
 
     fn prepare_build(
@@ -2257,6 +2257,7 @@ mod tests {
         for configured in [output.join("kernels"), output.join("boot/esp")] {
             let settings = Settings {
                 boot: configured,
+                host: Host::fixture(),
                 ..Settings::default()
             };
             let error = settings
@@ -2275,22 +2276,25 @@ mod tests {
         fs::create_dir(&efi).unwrap();
         let alias = root.join("alias");
         std::os::unix::fs::symlink(&efi, &alias).unwrap();
-        let error = Settings::default()
-            .bind_local_output(&args, &alias, || {
-                Ok(firmware::Detected {
-                    boot: efi.clone(),
-                    loader: efi.join("EFI/limine.efi"),
-                    config: efi.join("boot/limine.conf"),
-                    identity: EspIdentity {
-                        filesystem_uuid: "ABCD-1234".into(),
-                        partition_uuid: None,
-                    },
-                    target: "UEFI/x86-64/x86-64".parse().unwrap(),
-                    partition: 1,
-                })
+        let error = Settings {
+            host: Host::fixture(),
+            ..Settings::default()
+        }
+        .bind_local_output(&args, &alias, || {
+            Ok(firmware::Detected {
+                boot: efi.clone(),
+                loader: efi.join("EFI/limine.efi"),
+                config: efi.join("boot/limine.conf"),
+                identity: EspIdentity {
+                    filesystem_uuid: "ABCD-1234".into(),
+                    partition_uuid: None,
+                },
+                target: "UEFI/x86-64/x86-64".parse().unwrap(),
+                partition: 1,
             })
-            .err()
-            .unwrap();
+        })
+        .err()
+        .unwrap();
         assert!(
             error
                 .to_string()
@@ -2305,7 +2309,7 @@ mod tests {
         let machine = "0123456789abcdef0123456789abcdef".parse().unwrap();
         for global in ["generator = 'booster'", "generator = ['booster']"] {
             let settings: Settings = toml::from_str(&format!(
-                "[hook]\ngroup = 'CachyOS'\ncmdline = 'rw'\n{global}\n\
+                "[hook]\ngroup = 'Demo Linux'\ncmdline = 'rw'\n{global}\n\
                  [kernels.'linux-lts.1+test']\ngenerator = ['mkinitcpio', 'dracut']\n"
             ))
             .unwrap();
@@ -2374,11 +2378,14 @@ mod tests {
         });
         let settings: Settings = toml::from_str(
             "targets = ['uefi/x86-64/x86-64']\nprimary_target = 'uEfI/X86-64/X86-64'\n\
-             [hook]\ngenerator = 'booster'\ngroup = 'CachyOS'\ncmdline = 'rootflags=subvol=/@snapshot'\n"
+             [hook]\ngenerator = 'booster'\ngroup = 'Demo Linux'\ncmdline = 'rootflags=subvol=/fixture-snapshot'\n"
         ).unwrap();
-        let mut settings = settings
-            .for_recovery(&args, "/tmp/test-recovery".into(), Some(false))
-            .unwrap();
+        let mut settings = Settings {
+            host: Host::fixture(),
+            ..settings
+        }
+        .for_recovery(&args, "/tmp/test-recovery".into(), Some(false))
+        .unwrap();
         let machine = "0123456789abcdef0123456789abcdef".parse().unwrap();
         assert_eq!(
             settings.primary().unwrap().to_string(),
@@ -2391,7 +2398,7 @@ mod tests {
                 .command_line
                 .unwrap()
                 .as_str(),
-            "rootflags=subvol=/@snapshot"
+            "rootflags=subvol=/fixture-snapshot"
         );
         settings.hook.as_mut().unwrap().cmdline = None;
         // An unavailable config proves recovery options never consult the live menu.
@@ -2410,7 +2417,7 @@ mod tests {
         });
         for expected in [Some(false), Some(true), None] {
             let settings: Settings = toml::from_str(
-                "[hook]\ngenerator = 'booster'\ncmdline = 'rw'\n[uki_signing]\nallow_unsigned = true\n",
+                "[hook]\ngroup = 'Demo Linux'\ngenerator = 'booster'\ncmdline = 'rw'\n[uki_signing]\nallow_unsigned = true\n",
             ).unwrap();
             let settings = settings
                 .for_recovery(&args, "/tmp/test-recovery".into(), expected)
@@ -2444,9 +2451,10 @@ mod tests {
                     default: Default::default(),
                 }
             });
-            let settings: Settings =
-                toml::from_str("[hook]\ngenerator = 'booster'\ngroup = 'CachyOS'\ncmdline = 'rw'")
-                    .unwrap();
+            let settings: Settings = toml::from_str(
+                "[hook]\ngenerator = 'booster'\ngroup = 'Demo Linux'\ncmdline = 'rw'",
+            )
+            .unwrap();
             let settings = settings.complete_hook(&args).unwrap();
             assert_eq!(
                 settings
@@ -2589,7 +2597,7 @@ kernel_order = { patterns = ["linux-lts.*", "*"] }
                     loader: loader.clone(),
                     config,
                     identity: EspIdentity {
-                        filesystem_uuid: "23ED-28CA".into(),
+                        filesystem_uuid: "ABCD-1234".into(),
                         partition_uuid: None,
                     },
                     target,

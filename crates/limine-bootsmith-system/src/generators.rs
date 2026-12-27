@@ -13,7 +13,7 @@ use limine_bootsmith_core::managed::BootVariant;
 pub struct Microcode {
     pub image: Option<PathBuf>,
     pub search: Vec<PathBuf>,
-    pub vendor: Option<String>,
+    pub vendor: fn() -> Option<String>,
     pub warn_if_missing: bool,
 }
 
@@ -23,15 +23,17 @@ impl Default for Microcode {
             image: None,
             search: vec![PathBuf::from("/boot")],
             warn_if_missing: true,
-            vendor: fs::read_to_string("/proc/cpuinfo").ok().and_then(|cpu| {
-                cpu.lines()
-                    .filter_map(|line| line.split_once(':'))
-                    .find_map(|(key, value)| {
-                        (key.trim() == "vendor_id").then(|| value.trim().into())
-                    })
-            }),
+            vendor: cpu_vendor,
         }
     }
+}
+
+pub(crate) fn cpu_vendor() -> Option<String> {
+    fs::read_to_string("/proc/cpuinfo").ok().and_then(|cpu| {
+        cpu.lines()
+            .filter_map(|line| line.split_once(':'))
+            .find_map(|(key, value)| (key.trim() == "vendor_id").then(|| value.trim().into()))
+    })
 }
 
 impl Microcode {
@@ -40,7 +42,8 @@ impl Microcode {
         if !matches!(request.cpu, Some(Ia32 | X86_64)) {
             return Ok(None);
         }
-        let filename = match self.vendor.as_deref() {
+        let vendor = self.image.is_none().then(self.vendor).flatten();
+        let filename = match vendor.as_deref() {
             Some("AuthenticAMD") => Some("amd-ucode.img"),
             Some("GenuineIntel") => Some("intel-ucode.img"),
             _ => None,

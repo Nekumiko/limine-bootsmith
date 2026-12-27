@@ -1,5 +1,3 @@
-mod cli;
-
 fn main() -> std::process::ExitCode {
-    cli::run()
+    limine_bootsmith::run(limine_bootsmith_system::application::Host::System)
 }

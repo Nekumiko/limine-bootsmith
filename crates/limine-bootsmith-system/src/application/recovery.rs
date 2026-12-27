@@ -20,7 +20,7 @@ use limine_config::{
 use super::{
     Outcome, Published, ResultData,
     args::{RecoveryPhase, Request},
-    discover_entries, finish_menu, firmware, prepare_build_inputs,
+    discover_entries, finish_menu, prepare_build_inputs,
     settings::{EnrollmentSettings, Settings},
     validate_source,
 };
@@ -46,7 +46,7 @@ pub(super) fn run(
         || PathBuf::from("/tmp"),
         |directory| directory.path().into(),
     );
-    let mut settings = settings.for_recovery(args, store, firmware::secure_boot())?;
+    let mut settings = settings.for_recovery(args, store, args.host.secure_boot())?;
     if let RecoveryPhase::Prepare(kernels) = phase {
         let hook = settings.hook.as_ref().expect("recovery hook defaults");
         let inventory = KernelInventory::pacman(&hook.modules)?;
@@ -78,7 +78,7 @@ pub(super) fn run(
     }
     let lock = lock.with_recovery_context(context);
     let mut options = settings.update_options(
-        hook.machine()?,
+        hook.machine(settings.host)?,
         None,
         inventory.kernels().map(|kernel| kernel.pkgbase()),
     )?;

@@ -23,10 +23,10 @@ fn repeated_booster_update_keeps_the_enrolled_pair() -> Outcome<()> {
         let root = temp.path();
         let modules = root.join("modules/6.1");
         fs::create_dir_all(&modules)?;
-        fs::write(modules.join("pkgbase"), "linux-cachyos")?;
+        fs::write(modules.join("pkgbase"), "linux-demo")?;
         fs::write(modules.join("vmlinuz"), "linux")?;
         for (name, script) in [
-            ("pacman", r#"echo "linux-cachyos $PWD/modules/6.1/pkgbase""#),
+            ("pacman", r#"echo "linux-demo $PWD/modules/6.1/pkgbase""#),
             (
                 "booster",
                 r#"for output do :; done
@@ -56,7 +56,7 @@ printf initramfs > "$output""#,
         format!("EFI data++CONFIG_B2SUM_SIGNATURE++{}", "0".repeat(128)),
     )?;
     let mut runner = FakeEnroll;
-    let wallpaper = root.path().join("wallpaper.qoi");
+    let wallpaper = root.path().join("fixture-background.qoi");
     fs::write(
         &wallpaper,
         b"qoif\0\0\0\x01\0\0\0\x01\x03\0\xc0\0\0\0\0\0\0\0\x01",
@@ -71,20 +71,21 @@ boot={boot:?}
 config={config:?}
 targets=["UEFI/x86-64/x86-64"]
 [hook]
-group="CachyOS"
+group="Demo Linux"
 modules={modules:?}
 machine="1234567890abcdef1234567890abcdef"
 cmdline="rw"
 generator="booster"
 producer_store="producer"
 [limine]
-timeout="0.2"
-remember_last_entry=true
+timeout="3"
+remember_last_entry=false
 wallpaper={wallpaper:?}
 "#
         ),
     )?;
     let mut settings = Settings::load(Some(&settings_path))?.unwrap();
+    settings.host = Host::fixture();
     settings.local_output = true;
     let scope = settings.scope()?;
     let resolver = settings.resolver(scope.targets())?;
@@ -131,14 +132,14 @@ wallpaper={wallpaper:?}
     let count = first.built;
     assert!(count > 0);
     let menu = fs::read_to_string(&config)?;
-    assert!(menu.contains("/+CachyOS\n"));
+    assert!(menu.contains("/+Demo Linux\n"));
     let check_selection = |text: &str| -> Outcome<()> {
         let doc = Document::parse(text)?;
         let view = doc.semantic(scope.targets()[0])?;
         let DefaultEntry::Resolved { selector, .. } = view.default_entry() else {
             panic!("expected a resolved default in {text}");
         };
-        assert_eq!(selector.value.to_string(), "CachyOS/linux-cachyos");
+        assert_eq!(selector.value.to_string(), "Demo Linux/linux-demo");
         Ok(())
     };
     check_selection(&menu)?;

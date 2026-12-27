@@ -22,3 +22,7 @@ miette = { version = "7.6", features = ["fancy-no-syscall"] }
 
 [dev-dependencies]
 hex.workspace = true
+
+[[example]]
+name = "fixture-cli"
+path = "tests/support/fixture.rs"

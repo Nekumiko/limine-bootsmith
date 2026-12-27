@@ -100,7 +100,9 @@ impl Discovery {
         }
         let mut warnings = Vec::new();
         let boot = boot.canonicalize()?;
-        let mut esps: BTreeMap<_, _> = firmware::mounted_esps()
+        let mut esps: BTreeMap<_, _> = settings
+            .host
+            .mounted_esps()
             .unwrap_or_else(|e| {
                 warnings.push(format!("ESP scan incomplete: {e}"));
                 Vec::new()
@@ -144,7 +146,9 @@ impl Discovery {
             RecoveryEsp::find()
         });
         let firmware = if os && uefi {
-            firmware::options()
+            settings
+                .host
+                .options()
                 .unwrap_or_else(|e| {
                     warnings.push(format!("firmware scan incomplete: {e}"));
                     Vec::new()

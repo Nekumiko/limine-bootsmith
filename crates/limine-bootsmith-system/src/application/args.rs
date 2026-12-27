@@ -6,6 +6,7 @@ use limine_bootsmith_core::managed::MachineId;
 use limine_config::semantic::*;
 
 pub struct Request {
+    pub host: super::Host,
     pub observer: crate::build::Observer,
     pub settings: Option<PathBuf>,
     pub boot_root: Option<PathBuf>,
@@ -31,6 +32,7 @@ impl Request {
             Destination::Installed
         };
         Self {
+            host: Default::default(),
             observer: Default::default(),
             command,
             destination,

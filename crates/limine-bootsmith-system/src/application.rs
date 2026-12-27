@@ -11,6 +11,8 @@ mod entries;
 pub mod firmware;
 mod globals;
 mod history;
+mod host;
+pub use host::Host;
 pub mod inspection;
 mod manual;
 pub use history::RestoreFailure;
@@ -179,11 +181,15 @@ impl Request {
         if let Operation::Menu(menu) = &self.command {
             menu.validate()?;
         }
-        let settings = Settings::load(self.settings.as_deref())?;
+        let loaded = match (&self.settings, self.host) {
+            (None, Host::Offline { .. }) => None,
+            (path, _) => Settings::load(path.as_deref())?,
+        };
+        let configured = loaded.is_some();
+        let mut settings = loaded.unwrap_or_default();
+        settings.host = self.host;
         match (&self.destination, &self.command) {
-            (Destination::SnapshotOverlay, Operation::RecoveryRollback { .. }) => {
-                Ok(settings.unwrap_or_default())
-            }
+            (Destination::SnapshotOverlay, Operation::RecoveryRollback { .. }) => Ok(settings),
             (_, Operation::RecoveryRollback { .. }) | (Destination::SnapshotOverlay, _) => {
                 Err(io::Error::other(
                     "snapshot rollback requires the recovery overlay and rejects local output",
@@ -193,24 +199,20 @@ impl Request {
             (Destination::LocalOutput(_), Operation::Install { .. }) => {
                 Err(io::Error::other("install requires a mounted EFI System Partition").into())
             }
-            (Destination::LocalOutput(path), _) => {
-                settings.unwrap_or_default().for_local_output(self, path)
-            }
+            (Destination::LocalOutput(path), _) => settings.for_local_output(self, path),
             (
                 Destination::Installed,
                 Operation::List(i) | Operation::Show { inspection: i, .. },
-            ) => settings
-                .unwrap_or_default()
-                .read_binding(self, i.target.is_none()),
-            (Destination::Installed, Operation::Check(i)) => settings
-                .unwrap_or_default()
-                .read_binding(self, !i.syntax_only && i.target.is_empty()),
-            (Destination::Installed, Operation::Maintenance(_)) => {
-                Settings::for_maintenance(settings, &self.command)?.ok_or_else(|| {
-                    io::Error::other("supply a TOML settings file with --settings FILE").into()
-                })
+            ) => settings.read_binding(self, i.target.is_none()),
+            (Destination::Installed, Operation::Check(i)) => {
+                settings.read_binding(self, !i.syntax_only && i.target.is_empty())
             }
-            (Destination::Installed, _) => Settings::for_bound_command(settings, self),
+            (Destination::Installed, Operation::Maintenance(_)) => settings
+                .for_maintenance(configured, &self.command)?
+                .ok_or_else(|| {
+                    io::Error::other("supply a TOML settings file with --settings FILE").into()
+                }),
+            (Destination::Installed, _) => settings.for_bound_command(self),
         }
     }
     pub fn run(&self, input: &mut dyn io::BufRead) -> Outcome<ResultData> {
@@ -268,7 +270,7 @@ fn capture_removals(
     let lock = settings.lock()?;
     let input = required_targets(input, "capture-removals")?;
     let hook = settings.hook.as_ref().expect("hook defaults");
-    let machine = hook.machine()?;
+    let machine = hook.machine(settings.host)?;
     let inventory = inventory(&hook.modules)?;
     let queued = record_removals(&lock, machine, input, &inventory)?;
     Ok(ResultData::Queued(queued.into_iter().collect()))
@@ -947,7 +949,7 @@ fn preview_update(
     let selected = inventory.kernels().filter(|kernel| request.selects(kernel));
 
     let mut options = settings.update_options(
-        hook.machine()?,
+        hook.machine(settings.host)?,
         None,
         selected.map(|kernel| kernel.pkgbase()),
     )?;
@@ -1365,7 +1367,7 @@ fn execute_update(
     if installation && inventory.kernels().next().is_none() {
         return Err(io::Error::other("installation requires an installed Linux kernel").into());
     }
-    let machine = hook.machine()?;
+    let machine = hook.machine(settings.host)?;
     check_package(&inventory, package)?;
     let recovered = lock.finish_pending(&deployment.mode, &mut NoObserver)?;
     let bytes = lock.config_bytes()?;

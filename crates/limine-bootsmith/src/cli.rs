@@ -30,7 +30,7 @@ use serde_json::json;
 use std::{
     collections::BTreeSet, error::Error, fmt::Write as _, io, path::Path, process::ExitCode,
 };
-pub(super) fn run() -> ExitCode {
+pub(super) fn run(host: app::Host) -> ExitCode {
     let mut args = match Invocation::parse_from(std::env::args_os()) {
         Ok(args) => args,
         Err(error)
@@ -56,6 +56,7 @@ pub(super) fn run() -> ExitCode {
         }
         Err(error) => error.exit(),
     };
+    args.request.host = host;
     args.request.observer = limine_bootsmith_system::build::Observer::new(output::progress);
     args.color = output::configure_color(
         args.color,

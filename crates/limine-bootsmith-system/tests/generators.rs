@@ -315,7 +315,7 @@ fi
         let mut runner = Dracut {
             program: directory.join("dracut"),
             microcode: Microcode {
-                vendor: None,
+                vendor: || None,
                 ..Microcode::default()
             },
             native_uki,
@@ -434,7 +434,7 @@ fn installed_generators_build_and_sign_real_ukis() {
         Box::new(Mkinitcpio::default()) as Box<dyn limine_bootsmith_system::arch::BuildRunner>,
         Box::new(Booster {
             microcode: Microcode {
-                vendor: None,
+                vendor: || None,
                 ..Microcode::default()
             },
             ..Booster::default()
@@ -444,7 +444,7 @@ fn installed_generators_build_and_sign_real_ukis() {
         calls.push(Box::new(Dracut {
             program: program.into(),
             microcode: Microcode {
-                vendor: None,
+                vendor: || None,
                 ..Microcode::default()
             },
             ..Dracut::default()
